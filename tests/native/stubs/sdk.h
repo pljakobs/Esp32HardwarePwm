@@ -27,6 +27,9 @@
 #define pdPASS 1
 #define portMAX_DELAY UINT32_MAX
 #define tskIDLE_PRIORITY 0
+#ifndef portNUM_PROCESSORS
+#define portNUM_PROCESSORS 2
+#endif
 #define pdMS_TO_TICKS(x) TickType_t(x)
 #define debug_e(...) ((void)0)
 #define debug_w(...) ((void)0)
@@ -58,6 +61,7 @@ inline std::atomic<int> isrNotifications{0};
 inline std::atomic<bool> lastIsrWoken{false};
 inline bool rejectPosts = false;
 inline int tasks = 0;
+inline int workerCore = -1;
 inline int timers = 0;
 inline int timerCreateError = ESP_OK;
 inline int starts = 0;
@@ -130,6 +134,12 @@ inline void mockExitCritical(portMUX_TYPE* mux, bool fromIsr) {
 #define portENTER_CRITICAL_ISR(mux) mockEnterCritical((mux), true)
 #define portEXIT_CRITICAL_ISR(mux) mockExitCritical((mux), true)
 inline int xTaskCreate(void (*)(void*), const char*, int, void*, int, TaskHandle_t* task) {
+	Mock::workerCore = -1;
+	++Mock::tasks; *task = reinterpret_cast<void*>(1); return pdPASS;
+}
+inline int xTaskCreatePinnedToCore(void (*)(void*), const char*, int, void*, int, TaskHandle_t* task,
+								   BaseType_t core) {
+	Mock::workerCore = core;
 	++Mock::tasks; *task = reinterpret_cast<void*>(1); return pdPASS;
 }
 inline void xTaskNotifyGive(TaskHandle_t) {}

@@ -4,9 +4,21 @@ A comprehensive C++ wrapper for the ESP32 LEDC PWM functionality, designed for t
 
 ## Experimental shared fade worker
 
-This branch uses **one unpinned FreeRTOS worker** (priority idle + 2, 4096-byte
-stack) for all instances. It runs on single-core and multi-core FreeRTOS
-configurations without SoC-name checks or affinity settings.
+This branch uses **one FreeRTOS worker**, unpinned by default (priority idle + 2,
+4096-byte stack), for all instances. It runs on single-core and multi-core
+FreeRTOS configurations.
+
+Set the Sming build variable `HWPWM_SERVICE_CORE=0` or `HWPWM_SERVICE_CORE=1`
+to pin the worker to an enabled CPU. Leave it empty for the default unpinned
+behavior. Changing the setting triggers a component rebuild; selecting a CPU
+outside `portNUM_PROCESSORS` fails compilation (for example, core 1 on a
+single-core build).
+
+Affinity only controls worker placement, not Sming callback delivery.
+Completion notifications still use `System.queueCallback()`, so concurrent
+posting requires a correctly synchronized Sming dispatcher even when this
+worker is unpinned. Affinity does not fix dispatcher races or guarantee
+recovery after a tcpip mailbox rejection.
 
 The LEDC ISR publishes completion signals in internal RAM under a short
 FreeRTOS ISR critical section and wakes the worker. The worker consumes
@@ -97,6 +109,8 @@ calibration, shared instances, concurrent public/worker serialization and
 teardown (including late ISR, queued trampoline and self-deletion).
 Deferred timer initialization and hardware release without frequency setters
 have dedicated regressions.
+The suite also checks unpinned creation and explicit core 0 (single-core) and
+core 1 (dual-core) placement.
 The existing production cycle-selection tests are included.
 These mocks do not reproduce the IDF ISR/driver timing or FreeRTOS scheduler.
 The **Native Tests** GitHub Actions workflow runs this suite on every push and

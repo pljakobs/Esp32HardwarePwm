@@ -30,6 +30,11 @@ int main()
 		Mock::timerCreateError = ESP_ERR_INVALID_STATE;
 		Pwm pwm(pins, config);
 		assert(pwm.isInitialized() && Mock::tasks == 1 && Mock::timers == 0);
+#ifdef HWPWM_SERVICE_CORE
+		assert(Mock::workerCore == HWPWM_SERVICE_CORE);
+#else
+		assert(Mock::workerCore == -1);
+#endif
 		poll();
 		assert(Mock::timers == 0);
 		Mock::timerCreateError = ESP_OK;
