@@ -390,6 +390,54 @@ int main()
 		assert(!bank.hasPendingCallbacks());
 	}
 	drain();
+	// Spread spectrum sweeps the base frequency in bounded, glitch-safe steps.
+	{
+		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		// A one-cycle subsampling interval is clamped to two PWM periods so a
+		// pending divider latch completes before the next one is armed.
+		assert(ss.spectrumIntervalUs_ == 2 * 1000000 / 8000);
+		const int32_t base = 8000;
+		const int32_t width = base * 15 / 100;
+		const int32_t maxStep = 3 * (width / 16) / 2; // bounded per-step delta
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 200; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.size() >= 190);
+		int32_t prev = base, minF = base, maxF = base;
+		for(const auto& entry : Mock::freqHistory) {
+			assert(entry.first == 0);
+			const int32_t f = int32_t(entry.second);
+			// Never leaves the configured band...
+			assert(f >= base - width && f <= base + width);
+			// ...and never jumps: each divider re-latch stays small.
+			assert(std::abs(f - prev) <= maxStep);
+			prev = f;
+			minF = std::min(minF, f);
+			maxF = std::max(maxF, f);
+		}
+		// The triangular sweep actually traverses the whole band.
+		assert(minF == base - width && maxF == base + width);
+		// Steps are deferred while a hardware fade is active.
+		assert(ss.fadeChan(0, 100, 10));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		Mock::complete(0, 0);
+		poll();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		drain();
+	}
+	drain();
 	// A normally initialized instance must release hardware without setFrequency().
 	{
 		const auto stops = Mock::stops;

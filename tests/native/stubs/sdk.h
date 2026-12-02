@@ -70,6 +70,7 @@ inline uint32_t frequency[2][4]{};
 inline bool fadeConfigured[2][8]{};
 inline int fadeReplays = 0;
 inline int dutyUpdates = 0;
+inline std::vector<std::pair<int, uint32_t>> freqHistory; // (timer, freq) per ledc_set_freq
 inline std::deque<std::pair<void (*)(uint32_t), uint32_t>> callbacks;
 }
 struct ledc_cb_param_t { int speed_mode; int channel; uint32_t duty; };
@@ -170,7 +171,9 @@ inline int ledc_cb_register(int mode, int ch, ledc_cbs_t* cb, void* arg) {
 inline int ledc_timer_pause(int, int) { return ESP_OK; }
 inline int ledc_stop(int, int, bool) { ++Mock::stops; return ESP_OK; }
 inline int ledc_set_freq(int mode, int timer, uint32_t freq) {
-	Mock::frequency[mode][timer] = freq; return ESP_OK;
+	Mock::frequency[mode][timer] = freq;
+	Mock::freqHistory.push_back({timer, freq});
+	return ESP_OK;
 }
 inline uint32_t ledc_get_freq(int mode, int timer) { return Mock::frequency[mode][timer]; }
 inline uint32_t ledc_get_duty(int mode, int ch) { return Mock::duty[mode][ch]; }

@@ -112,7 +112,7 @@ target is zero. Native regressions cover this sequence and staged-write latching
 - **Multiple PWM Instances**: Create multiple independent PWM instances with different configurations
 - **Flexible Configuration**: Support for different frequencies, duty resolutions (1-20 bits), and speed modes
 - **Phase Shifting**: Built-in support for phase shifting to reduce EMI
-- **Spread Spectrum**: Optional spread-spectrum modulation of the base frequency to further reduce EMI
+- **Spread Spectrum**: Optional spread-spectrum modulation of the base frequency to further reduce EMI. The frequency is swept through `base ± WidthPercent%` as a jittered triangular ramp with a small bounded step per update (one update every `Subsampling` PWM cycles, at least two cycles apart). Steps are bounded because re-latching the LEDC timer divider with a large jump while the timer runs can make a channel miss its turn-off compare point and emit a full-brightness cycle (visible flicker). Updates are deferred while a hardware fade is active on the instance.
 - **Hardware Fade**: Hardware-accelerated linear fade transitions via the ESP32 LEDC fade engine
 - **Fade Queue**: Per-channel FIFO and CYCLIC fade queues with completion callbacks
 

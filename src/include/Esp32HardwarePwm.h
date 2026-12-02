@@ -672,6 +672,8 @@ private:
 	SpreadSpectrumConfig spreadSpectrum_;
 	int64_t nextSpectrumUs_ = 0;
 	uint32_t spectrumIntervalUs_ = 0;
+	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
+	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -744,7 +746,20 @@ private:
 	bool setupSpreadSpectrum(int frequency, SpreadSpectrumConfig& config);
 
 	/**
-     * @brief Handle spread spectrum modulation
+     * @brief Advance spread spectrum modulation by one step
+     *
+     * Sweeps the PWM base frequency through [base - width, base + width] as a
+     * jittered triangular ramp with a bounded per-step frequency delta, instead
+     * of jumping to an independent random frequency on every update. Each step
+     * re-latches the LEDC timer divider on a *running* timer; the LEDC output
+     * stage turns a channel off on an equality match of the counter, so large
+     * divider jumps can make a channel miss its turn-off point and emit a
+     * full-brightness cycle (visible flicker). Bounded steps keep every
+     * re-latch small enough to be glitch-free on all ESP32 variants while
+     * still spreading the PWM energy across the configured band.
+     *
+     * Steps are deferred while any hardware fade is active on this instance,
+     * since the LEDC fade engine derives its step timing from PWM cycles.
      */
 	void handleSpreadSpectrum();
 
