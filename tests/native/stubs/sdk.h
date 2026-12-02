@@ -46,7 +46,7 @@ using ledc_channel_t = int;
 using ledc_timer_t = int;
 using ledc_clk_cfg_t = int;
 enum ledc_timer_bit_t { LEDC_TIMER_10_BIT = 10, LEDC_TIMER_12_BIT = 12 };
-constexpr int LEDC_LOW_SPEED_MODE = 0, LEDC_CHANNEL_0 = 0, LEDC_TIMER_0 = 0;
+constexpr int LEDC_LOW_SPEED_MODE = 0, LEDC_HIGH_SPEED_MODE = 1, LEDC_CHANNEL_0 = 0, LEDC_TIMER_0 = 0;
 constexpr int LEDC_SPEED_MODE_MAX = 2;
 template <typename T> using Delegate = std::function<T>;
 
@@ -74,6 +74,10 @@ inline bool fadeConfigured[2][8]{};
 inline int fadeReplays = 0;
 inline int dutyUpdates = 0;
 inline std::vector<std::pair<int, uint32_t>> freqHistory; // (timer, freq) per ledc_set_freq
+inline int hpoint[2][8]{};
+inline std::vector<std::pair<int, int>> hpointHistory; // (channel, hpoint) per ledc_set_duty_with_hpoint
+inline bool dutyStartPending[2][8]{}; // classic ESP32 conf1.duty_start latch-pending flag (manually driven)
+inline int periphResets = 0;
 inline std::deque<std::pair<void (*)(uint32_t), uint32_t>> callbacks;
 }
 struct ledc_cb_param_t { int speed_mode; int channel; uint32_t duty; };
@@ -153,8 +157,18 @@ inline int esp_timer_create(const esp_timer_create_args_t*, esp_timer_handle_t* 
 inline int esp_timer_stop(esp_timer_handle_t) { return ESP_OK; }
 inline int esp_timer_delete(esp_timer_handle_t) { return ESP_OK; }
 inline int esp_timer_start_once(esp_timer_handle_t, uint64_t) { return ESP_OK; }
-inline uint32_t esp_random() { return 0; }
+// Deterministic LCG so spread-spectrum tests exercise real jitter reproducibly.
+inline uint32_t esp_random() {
+	static uint32_t state = 0x12345678u;
+	state = state * 1664525u + 1013904223u;
+	return state;
+}
 inline void periph_module_enable(int) {}
+inline void periph_module_reset(int) { ++Mock::periphResets; }
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+// Mirrors the classic-ESP32 conf1.duty_start latch-pending register check.
+inline bool hwDutyLatchPending(int mode, int ch) { return Mock::dutyStartPending[mode][ch]; }
+#endif
 inline const char* esp_err_to_name(int) { return "mock"; }
 inline int ledc_fade_func_install(int) { return ESP_OK; }
 inline int ledc_timer_config(const ledc_timer_config_t* c) {
@@ -198,7 +212,9 @@ inline int ledc_update_duty(int mode, int ch) {
 	if(Mock::fadeConfigured[mode][ch]) ++Mock::fadeReplays;
 	return ESP_OK;
 }
-inline int ledc_set_duty_with_hpoint(int mode, int ch, uint32_t duty, int) {
+inline int ledc_set_duty_with_hpoint(int mode, int ch, uint32_t duty, int hpoint) {
+	Mock::hpoint[mode][ch] = hpoint;
+	Mock::hpointHistory.push_back({ch, hpoint});
 	return ledc_set_duty(mode, ch, duty);
 }
 inline int ledc_fade_stop(int, int) { return ESP_OK; }

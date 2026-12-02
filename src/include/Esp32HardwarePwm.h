@@ -156,8 +156,9 @@ public:
 
 	struct SpreadSpectrumConfig {
 		SpreadSpectrumMode mode = SpreadSpectrumMode::OFF; ///< Spread spectrum mode
-		uint8_t WidthPercent = 0;						   ///< Frequency deviation as percentage of base frequency
-		uint16_t Subsampling = 0;						   ///< Number of PWM cycles between frequency updates
+		uint8_t WidthPercent = 0;  ///< Modulation width: % of base frequency (high-speed timer sweep)
+								   ///< or % of PWM period (low-speed pulse-position jitter)
+		uint16_t Subsampling = 0;  ///< Number of PWM cycles between modulation updates
 	};
 
 	struct TimerConfig {
@@ -218,6 +219,17 @@ public:
      * @return Frequency in Hz
      */
 	uint32_t getFrequency() const;
+
+	/** @brief Diagnostic: number of spread-spectrum steps applied so far
+     * @return Cumulative count of applied steps (frequency-sweep or
+     *         pulse-position updates). Sample twice to derive the step rate
+     *         and correlate it with observed artefacts.
+     */
+	uint32_t spreadSpectrumStepCount() const
+	{
+		Guard guard;
+		return spectrumSteps_;
+	}
 
 	/** @brief Set PWM period in microseconds
      * @param period_us Period in microseconds
@@ -758,8 +770,9 @@ private:
 	SpreadSpectrumConfig spreadSpectrum_;
 	int64_t nextSpectrumUs_ = 0;
 	uint32_t spectrumIntervalUs_ = 0;
-	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
-	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
+	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz (high-speed sweep only)
+	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down; high-speed sweep only)
+	uint32_t spectrumSteps_ = 0; ///< Diagnostic: number of applied spread-spectrum steps
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -835,20 +848,66 @@ private:
 	/**
      * @brief Advance spread spectrum modulation by one step
      *
-     * Sweeps the PWM base frequency through [base - width, base + width] as a
-     * jittered triangular ramp with a bounded per-step frequency delta, instead
-     * of jumping to an independent random frequency on every update. Each step
-     * re-latches the LEDC timer divider on a *running* timer; the LEDC output
-     * stage turns a channel off on an equality match of the counter, so large
-     * divider jumps can make a channel miss its turn-off point and emit a
-     * full-brightness cycle (visible flicker). Bounded steps keep every
-     * re-latch small enough to be glitch-free on all ESP32 variants while
-     * still spreading the PWM energy across the configured band.
+     * Dispatches to the mechanism that is glitch-free for the timer in use.
+     * Hardware testing (classic ESP32, low-speed bank) showed that re-latching
+     * the divider of a *running* low-speed timer via ledc_set_freq() is never
+     * glitch-free, regardless of step size: the LEDC output stage turns a
+     * channel off on an equality match of the counter, and the divider latch
+     * can make it miss that point, emitting full-brightness PWM cycles.
      *
-     * Steps are deferred while any hardware fade is active on this instance,
-     * since the LEDC fade engine derives its step timing from PWM cycles.
+     * - Classic-ESP32 high-speed timers have TRM-documented glitch-free
+     *   changeover (auto-latched at counter overflow): a jittered triangular
+     *   frequency sweep is used there (stepSpectrumFrequencySweep()).
+     * - All low-speed timers (including the only bank on ESP32-C2/C3/C6/S2/S3
+     *   etc.): the timer is never touched after init. The spectrum is spread
+     *   by randomizing each channel's pulse position (hpoint) within
+     *   ±WidthPercent of the PWM period instead
+     *   (stepSpectrumPulsePosition()), using only the ordinary
+     *   overflow-synchronized channel update path.
+     *
+     * Steps are deferred while a hardware fade is active on this instance,
+     * while a staged duty write awaits update(), or (classic ESP32) while a
+     * previous duty latch (conf1.duty_start) is still pending on any owned
+     * channel.
      */
 	void handleSpreadSpectrum();
+
+	/**
+     * @brief Spread-spectrum step: bounded triangular sweep of the timer frequency.
+     * @note Only safe on classic-ESP32 high-speed timers. After each accepted
+     *       frequency change, duty + hpoint (+ dither fraction) are
+     *       unconditionally re-staged and re-latched on all idle channels.
+     */
+	void stepSpectrumFrequencySweep();
+
+	/**
+     * @brief Spread-spectrum step: randomize each channel's pulse position.
+     *
+     * Re-stages duty+hpoint per active channel (restoring Q4 dither bits) and
+     * latches via ledc_update_duty(). The jitter window rides on the channel's
+     * configured phase-shift hpoint and is constrained so that
+     * hpoint + duty (+1 when dithering) never exceeds the counter range.
+     */
+	void stepSpectrumPulsePosition();
+
+	/**
+     * @brief Whether spread spectrum currently modulates the pulse position.
+     *
+     * True when spread spectrum is enabled on a timer where the divider must
+     * never be re-latched at runtime (all low-speed timers). When true, every
+     * immediate duty write and fade start re-stages the configured base hpoint
+     * so a duty increase cannot overrun the counter range with a stale jitter.
+     */
+	bool spectrumUsesPulsePosition() const;
+
+	/**
+     * @brief Unconditionally re-stage and re-latch duty + hpoint (+ dither
+     *        fraction) on all idle channels after a timer frequency change.
+     *
+     * Channels with a staged write awaiting update() are re-staged with their
+     * identical pending values but not latched. Fading channels are skipped.
+     */
+	void reapplyDutyAfterFrequencyChange();
 
 	// Fade callback registered with ledc_cb_register per channel — runs in ISR context
 	static bool IRAM_ATTR fadeDoneCallback(const ledc_cb_param_t* param, void* arg);
