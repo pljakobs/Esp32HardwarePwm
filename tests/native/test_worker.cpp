@@ -390,6 +390,92 @@ int main()
 		assert(!bank.hasPendingCallbacks());
 	}
 	drain();
+	// Hardware duty dithering: Q4 fractional duty bits merged into the duty register.
+	{
+		Pwm dither(pins, config); // 12-bit → maxDuty 4095
+		assert(dither.isInitialized() && dither.isDitherEnabled());
+		assert(dither.getMaxDutyExt() == (dither.getMaxDuty() << Pwm::DitherBits));
+
+		// Static set: integer part through the driver, fraction via the register merge.
+		const auto fracWrites = Mock::fracWrites;
+		assert(dither.setDutyChanExt(0, (100u << 4) | 5u));
+		assert(Mock::duty[0][0] == 100 && Mock::dutyFrac[0][0] == 5);
+		assert(Mock::fracWrites == fracWrites + 1);
+		assert(dither.getDutyChan(0) == 100);
+		assert(dither.getDutyChanExt(0) == ((100u << 4) | 5u));
+
+		// Unchanged extended duty is a no-op; a fraction-only change latches.
+		auto updates = Mock::dutyUpdates;
+		assert(dither.setDutyChanExt(0, (100u << 4) | 5u));
+		assert(Mock::dutyUpdates == updates);
+		assert(dither.setDutyChanExt(0, (100u << 4) | 9u));
+		assert(Mock::dutyUpdates == updates + 1 && Mock::dutyFrac[0][0] == 9);
+
+		// The plain integer API clears any active fraction.
+		assert(dither.setDutyChan(0, 100));
+		assert(Mock::duty[0][0] == 100 && Mock::dutyFrac[0][0] == 0);
+
+		// Full scale cannot dither above the maximum duty.
+		assert(dither.setDutyChanExt(0, dither.getMaxDutyExt() + 13));
+		assert(Mock::duty[0][0] == 4095 && Mock::dutyFrac[0][0] == 0);
+
+		// A phase-shift write rewrites the register; the fraction is restored.
+		assert(dither.setDutyChanExt(0, (100u << 4) | 5u));
+		assert(dither.setPhaseShiftChan(0, 10));
+		assert(Mock::dutyFrac[0][0] == 5);
+
+		// Fades ramp to the integer target and latch the fraction on landing.
+		dither.setDutyChan(0, 0);
+		assert(dither.fadeChanExt(0, (200u << 4) | 7u, 10));
+		assert(Mock::target[0][0] == 200 && Mock::dutyFrac[0][0] == 0);
+		Mock::complete(0, 0);
+		poll();
+		assert(!dither.isFadingChan(0));
+		assert(Mock::duty[0][0] == 200 && Mock::dutyFrac[0][0] == 7);
+		assert(dither.getDutyChanExt(0) == ((200u << 4) | 7u));
+		// Latching the fraction re-armed a single-point duty config: later
+		// idle updates must not replay the completed ramp.
+		const auto replays = Mock::fadeReplays;
+		dither.update();
+		assert(Mock::fadeReplays == replays);
+
+		// Low end, where the steps are visible: land one dither step above 1.
+		dither.setDutyChan(0, 0);
+		assert(dither.fadeChanWithCycleLimitExt(0, (1u << 4) | 4u, 100, 1023));
+		assert(Mock::target[0][0] == 1);
+		Mock::now += 100000;
+		Mock::complete(0, 0);
+		poll();
+		assert(!dither.isFadingChan(0));
+		assert(Mock::duty[0][0] == 1 && Mock::dutyFrac[0][0] == 4);
+
+		// Fraction-only "fade" holds the integer duty and latches at the deadline.
+		assert(dither.fadeChanExt(0, (1u << 4) | 9u, 50));
+		assert(dither.isFadingChan(0) && Mock::dutyFrac[0][0] == 4);
+		Mock::now += 50000;
+		poll();
+		assert(!dither.isFadingChan(0) && Mock::dutyFrac[0][0] == 9);
+
+		// Disabling dithering rounds the active fraction away (9/16 rounds up)
+		// and makes extended values round to the nearest integer duty.
+		dither.setDitherEnabled(false);
+		assert(!dither.isDitherEnabled());
+		assert(Mock::duty[0][0] == 2 && Mock::dutyFrac[0][0] == 0);
+		assert(dither.setDutyChanExt(0, (300u << 4) | 8u));
+		assert(Mock::duty[0][0] == 301 && Mock::dutyFrac[0][0] == 0);
+		assert(dither.setDutyChanExt(0, (300u << 4) | 7u));
+		assert(Mock::duty[0][0] == 300);
+		dither.setDitherEnabled(true);
+
+		// A fixed duty mid-fade also drops the pending landing fraction.
+		dither.setDutyChan(0, 0);
+		assert(dither.fadeChanExt(0, (50u << 4) | 3u, 10));
+		assert(dither.setDutyChan(0, 40));
+		assert(dither.pins_[0].targetFrac == 0 && dither.pins_[0].dutyFrac == 0);
+		assert(Mock::duty[0][0] == 40 && Mock::dutyFrac[0][0] == 0);
+		drain();
+	}
+	drain();
 	// Spread spectrum sweeps the base frequency in bounded, glitch-safe steps.
 	{
 		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit

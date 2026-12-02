@@ -19,6 +19,33 @@
 #include <esp_timer.h>
 #include <algorithm>
 
+#ifndef HWPWM_MOCK_SDK
+#include <soc/ledc_struct.h>
+
+namespace
+{
+/**
+ * @brief Merge the 4 hardware dither (fractional duty) bits into the LEDC duty register.
+ *
+ * The LEDC duty register is Q4 fixed point on every ESP32 variant: IDF's
+ * ledc_ll_set_duty_int_part() writes `duty << 4` on all supported SoCs, and
+ * the TRM documents bits [3:0] as the fractional part — the hardware raises
+ * the integer duty by one in `frac` out of every 16 PWM cycles (dithering).
+ * The IDF driver API never exposes these bits, so they are merged here with a
+ * direct register write. The value only takes effect on the next duty latch
+ * (ledc_update_duty), exactly like the integer part written by ledc_set_duty.
+ */
+void hwSetDutyFraction(ledc_mode_t mode, ledc_channel_t channel, uint32_t duty, uint8_t frac)
+{
+#ifdef CONFIG_IDF_TARGET_ESP32P4
+	LEDC.channel_group[mode].channel[channel].duty_init.duty = (duty << 4) | (frac & 0x0Fu);
+#else
+	LEDC.channel_group[mode].channel[channel].duty.duty = (duty << 4) | (frac & 0x0Fu);
+#endif
+}
+} // namespace
+#endif // HWPWM_MOCK_SDK
+
 #ifdef HWPWM_TIMING_TRACE
 extern void IRAM_ATTR hwPwmTimingTrace(uint8_t event, uint8_t channel, uint32_t duty, uint32_t duration);
 #define PWM_TIMING_TRACE(event, channel, duty, duration) hwPwmTimingTrace(event, channel, duty, duration)
@@ -424,7 +451,37 @@ void Esp32HardwarePwm::stopAll(bool idle_level)
 // Primary interface — channel-indexed
 // ---------------------------------------------------------------------------
 
+void Esp32HardwarePwm::splitDutyExt(uint32_t dutyExt, uint32_t& duty, uint8_t& frac) const
+{
+	if(ditherEnabled_) {
+		duty = dutyExt >> DitherBits;
+		frac = dutyExt & (DitherSteps - 1);
+	} else {
+		duty = static_cast<uint32_t>((uint64_t(dutyExt) + DitherSteps / 2) >> DitherBits);
+		frac = 0;
+	}
+	const uint32_t max_duty = getMaxDuty();
+	if(duty >= max_duty) {
+		if(duty > max_duty) {
+			debug_w("Duty %u exceeds maximum %u, clamping", unsigned(duty), unsigned(max_duty));
+		}
+		duty = max_duty;
+		frac = 0; // cannot dither above full scale
+	}
+}
+
 bool Esp32HardwarePwm::setDutyChan(uint8_t channel, uint32_t duty, bool update_immediately)
+{
+	Guard guard;
+	const uint32_t max_duty = getMaxDuty();
+	if(duty > max_duty) {
+		debug_w("Duty %d exceeds maximum %d, clamping", duty, max_duty);
+		duty = max_duty;
+	}
+	return setDutyChanExt(channel, duty << DitherBits, update_immediately);
+}
+
+bool Esp32HardwarePwm::setDutyChanExt(uint8_t channel, uint32_t dutyExt, bool update_immediately)
 {
 	Guard guard;
 	if(!initialized_ || channel >= pins_.size()) {
@@ -433,6 +490,9 @@ bool Esp32HardwarePwm::setDutyChan(uint8_t channel, uint32_t duty, bool update_i
 	}
 
 	auto& cfg = pins_[channel];
+	uint32_t duty;
+	uint8_t frac;
+	splitDutyExt(dutyExt, duty, frac);
 
 	// A fixed duty overrides any fade in flight. Otherwise the running fade (and any
 	// queued segments) would carry on and overwrite the new duty when they complete.
@@ -443,25 +503,28 @@ bool Esp32HardwarePwm::setDutyChan(uint8_t channel, uint32_t duty, bool update_i
 		abortFadeChan(channel);
 	}
 
-	if(cfg.currentDuty == duty && !overridingFade && !(update_immediately && states_[channel].updatePending)) {
+	if(cfg.currentDuty == duty && cfg.dutyFrac == frac && !overridingFade &&
+	   !(update_immediately && states_[channel].updatePending)) {
 		debug_d("Duty for channel %d already at %d, no update needed", channel, duty);
 		return true; // no change
 	}
 
-	uint32_t max_duty = getMaxDuty();
-	if(duty > max_duty) {
-		debug_w("Duty %d exceeds maximum %d, clamping", duty, max_duty);
-		duty = max_duty;
-	}
-
-	debug_i("Setting duty for pin %d channel %d: %d", cfg.gpioPin, cfg.channel, duty);
+	debug_i("Setting duty for pin %d channel %d: %d (+%u/%u)", cfg.gpioPin, cfg.channel, duty, unsigned(frac),
+			unsigned(DitherSteps));
 	auto result = ledc_set_duty(timer_.speed_mode, cfg.channel, duty);
 	if(result != ESP_OK) {
 		debug_e("setDutyChan: channel %u failed: %s", channel, esp_err_to_name(result));
 		return false;
 	}
+	if(frac != 0) {
+		// ledc_set_duty wrote the register with a zero fraction; merge the
+		// dither bits before the value is latched.
+		hwSetDutyFraction(timer_.speed_mode, cfg.channel, duty, frac);
+	}
 	cfg.currentDuty = duty;
 	cfg.targetDuty = duty; // the next queued fade computes its range from here
+	cfg.dutyFrac = frac;
+	cfg.targetFrac = frac;
 	states_[channel].updatePending = true;
 
 	if(update_immediately) {
@@ -491,6 +554,66 @@ uint32_t Esp32HardwarePwm::getDutyChan(uint8_t channel)
 	return ledc_get_duty(timer_.speed_mode, pins_[channel].channel);
 }
 
+uint32_t Esp32HardwarePwm::getDutyChanExt(uint8_t channel)
+{
+	Guard guard;
+	if(!initialized_ || channel >= pins_.size()) {
+		return 0;
+	}
+	return (ledc_get_duty(timer_.speed_mode, pins_[channel].channel) << DitherBits) | pins_[channel].dutyFrac;
+}
+
+void Esp32HardwarePwm::setDitherEnabled(bool enable)
+{
+	Guard guard;
+	ditherEnabled_ = enable;
+	if(enable || !initialized_) {
+		return;
+	}
+	// Round away any fraction already active on idle channels; fading
+	// channels simply drop their pending landing fraction.
+	for(uint8_t i = 0; i < pins_.size(); ++i) {
+		auto& cfg = pins_[i];
+		cfg.targetFrac = 0;
+		if(!fadeDone_[i] || cfg.dutyFrac == 0) {
+			continue;
+		}
+		const uint32_t rounded =
+			std::min(getMaxDuty(), cfg.currentDuty + (cfg.dutyFrac >= DitherSteps / 2 ? 1u : 0u));
+		if(ledc_set_duty(timer_.speed_mode, cfg.channel, rounded) != ESP_OK) {
+			continue;
+		}
+		cfg.dutyFrac = 0;
+		if(ledc_update_duty(timer_.speed_mode, cfg.channel) == ESP_OK) {
+			cfg.currentDuty = rounded;
+			cfg.targetDuty = rounded;
+			states_[i].updatePending = false;
+		}
+	}
+}
+
+void Esp32HardwarePwm::applyTargetFraction(uint8_t channel)
+{
+	auto& cfg = pins_[channel];
+	if(cfg.dutyFrac == cfg.targetFrac) {
+		return;
+	}
+	// Re-arm a safe single-point duty configuration (direction=1, num=1,
+	// cycle=1, scale=0) so the latch cannot replay the completed ramp, then
+	// merge the fraction and latch both together.
+	if(ledc_set_duty(timer_.speed_mode, cfg.channel, cfg.currentDuty) != ESP_OK) {
+		return;
+	}
+	if(cfg.targetFrac != 0) {
+		hwSetDutyFraction(timer_.speed_mode, cfg.channel, cfg.currentDuty, cfg.targetFrac);
+	}
+	if(ledc_update_duty(timer_.speed_mode, cfg.channel) != ESP_OK) {
+		return;
+	}
+	cfg.dutyFrac = cfg.targetFrac;
+	states_[channel].updatePending = false;
+}
+
 bool Esp32HardwarePwm::setPhaseShiftChan(uint8_t channel, uint32_t phase_shift, bool update_immediately)
 {
 	Guard guard;
@@ -504,6 +627,10 @@ bool Esp32HardwarePwm::setPhaseShiftChan(uint8_t channel, uint32_t phase_shift, 
 	if(result != ESP_OK) {
 		debug_e("setPhaseShiftChan: channel %u failed: %s", channel, esp_err_to_name(result));
 		return false;
+	}
+	if(cfg.dutyFrac != 0) {
+		// The hpoint write cleared the fractional duty bits; restore them.
+		hwSetDutyFraction(timer_.speed_mode, cfg.channel, cfg.currentDuty, cfg.dutyFrac);
 	}
 	cfg.hpoint = phase_shift;
 	states_[channel].updatePending = true;
@@ -597,6 +724,8 @@ bool Esp32HardwarePwm::fadeHwChan(uint8_t channel_idx, uint32_t target_duty, uin
 		debug_e("fadeHwChan failed: %s", esp_err_to_name(result));
 		return false;
 	}
+	// The started ramp rewrote the duty register with a zero fraction.
+	pins_[channel_idx].dutyFrac = 0;
 	states_[channel_idx].updatePending = false;
 	if(useSteps) {
 		q.quantCarryUs = selection.errorUs;
@@ -621,6 +750,37 @@ bool Esp32HardwarePwm::fadeChan(uint8_t channel_idx, uint32_t target_duty, uint3
 	// fade was running we must force-start the new entry ourselves after enqueue.
 	abortFadeChan(channel_idx);
 	return queueDutyChan(channel_idx, target_duty, fade_time_ms);
+}
+
+bool Esp32HardwarePwm::fadeChanExt(uint8_t channel_idx, uint32_t target_duty_ext, uint32_t fade_time_ms, bool queue)
+{
+	Guard guard;
+	if(!initialized_ || !fadeEnabled_ || channel_idx >= pins_.size()) {
+		return false;
+	}
+	uint32_t duty;
+	uint8_t frac;
+	splitDutyExt(target_duty_ext, duty, frac);
+	if(!queue) {
+		abortFadeChan(channel_idx);
+	}
+	return queueDutyChan(channel_idx, duty, fade_time_ms, 0, frac);
+}
+
+bool Esp32HardwarePwm::fadeChanWithCycleLimitExt(uint8_t channel_idx, uint32_t target_duty_ext, uint32_t fade_time_ms,
+												 uint32_t max_cycles, bool queue)
+{
+	Guard guard;
+	if(!initialized_ || !fadeEnabled_ || channel_idx >= pins_.size() || max_cycles == 0) {
+		return false;
+	}
+	uint32_t duty;
+	uint8_t frac;
+	splitDutyExt(target_duty_ext, duty, frac);
+	if(!queue) {
+		abortFadeChan(channel_idx);
+	}
+	return queueDutyChan(channel_idx, duty, fade_time_ms, max_cycles, frac);
 }
 
 bool Esp32HardwarePwm::fadeChanWithCycleLimit(uint8_t channel_idx, uint32_t target_duty, uint32_t fade_time_ms,
@@ -656,6 +816,9 @@ void Esp32HardwarePwm::abortFadeChan(uint8_t channel_idx)
 	fadeDone_[channel_idx] = true;
 	pins_[channel_idx].currentDuty = ledc_get_duty(timer_.speed_mode, pins_[channel_idx].channel);
 	pins_[channel_idx].targetDuty = pins_[channel_idx].currentDuty;
+	// dutyFrac always mirrors the hardware register (a started ramp clears it);
+	// the cancelled fade's landing fraction must not be applied later.
+	pins_[channel_idx].targetFrac = pins_[channel_idx].dutyFrac;
 }
 
 bool Esp32HardwarePwm::isFadingChan(uint8_t channel_idx) const
@@ -976,6 +1139,7 @@ bool Esp32HardwarePwm::startNextFade(uint8_t channel_idx)
 		FadeEntry entry = dequeueFifo(q);
 		states_[channel_idx].notifyCompletion = true;
 		q.activeIsIntermediate = entry.isPartial;
+		pins_[channel_idx].targetFrac = entry.targetFrac;
 		if(entry.maxCycles != 0 && entry.fadeTimeMs != 0) {
 			q.workerFadeActive = true;
 			q.workerStartDuty = pins_[channel_idx].currentDuty;
@@ -999,6 +1163,7 @@ bool Esp32HardwarePwm::startNextFade(uint8_t channel_idx)
 	FadeEntry entry = q.entries[q.head];
 	states_[channel_idx].notifyCompletion = true;
 	q.activeIsIntermediate = entry.isPartial;
+	pins_[channel_idx].targetFrac = entry.targetFrac;
 	uint16_t nextHead = (q.head + 1) % q.cycleLen;
 	if(nextHead == 0 && onCyclicWrap_) {
 		notify(channel_idx, FadeWorker::Wrap);
@@ -1197,7 +1362,8 @@ uint32_t Esp32HardwarePwm::getReloadOverheadUs(uint8_t channel) const
 	return fadeQueues_[channel].reloadOverheadUs;
 }
 
-bool Esp32HardwarePwm::queueDutyChan(uint8_t channel, uint32_t targetDuty, uint32_t fadeTimeMs, uint32_t maxCycles)
+bool Esp32HardwarePwm::queueDutyChan(uint8_t channel, uint32_t targetDuty, uint32_t fadeTimeMs, uint32_t maxCycles,
+									 uint8_t targetFrac)
 {
 	if(!initialized_ || !fadeEnabled_ || channel >= pins_.size()) {
 		debug_e("queueDutyChan: not initialized, fade not installed, or channel %d out of range", channel);
@@ -1261,7 +1427,8 @@ bool Esp32HardwarePwm::queueDutyChan(uint8_t channel, uint32_t targetDuty, uint3
 			segTimeMs = 1;
 		}
 		q.entries[q.tail] = {segEnd, segTimeMs, /*isPartial=*/(s < nSegs - 1),
-							 (maxCycles != 0 && s == 0) ? maxCycles : 0};
+							 (maxCycles != 0 && s == 0) ? maxCycles : 0,
+							 /*targetFrac=*/uint8_t((s == nSegs - 1) ? targetFrac : 0)};
 		q.tail = (q.tail + 1) % (uint16_t)q.entries.size();
 	}
 
