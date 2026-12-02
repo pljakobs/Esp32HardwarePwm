@@ -1065,24 +1065,19 @@ void Esp32HardwarePwm::handleSpreadSpectrum()
 		}
 #endif
 	}
-#if SOC_LEDC_SUPPORT_HS_MODE
-	if(timer_.speed_mode == LEDC_HIGH_SPEED_MODE) {
-		// Classic-ESP32 high-speed timers have TRM-documented glitch-free
-		// runtime changeover (timer configuration updates are latched
-		// automatically at the next counter overflow), so the sweep runs
-		// unconditionally — no brightness gate needed.
-		stepSpectrumFrequencySweep();
-		return;
-	}
-#endif
-	// On low-speed timers re-latching the divider of a *running* timer can
-	// glitch: hardware testing shows occasional full-brightness PWM cycles
-	// even with minimal divider deltas. Those glitches are only *visible* at
-	// low brightness — and at low brightness the LED current, and with it the
-	// radiated EMI energy, is low as well. So the sweep is gated on duty:
-	// below the threshold it FREEZES in place (no step and no return-to-base,
-	// which would itself be a glitching divider write) and resumes from the
-	// frozen position once every lit channel is bright enough again.
+	// Re-latching the timer divider is not artefact-free at low duty on ANY
+	// bank. On low-speed timers it can emit a full-brightness cycle (missed
+	// turn-off compare). And even on classic-ESP32 high-speed timers — whose
+	// TRM-documented glitch-free changeover rules out that digital failure —
+	// the sweep itself amplitude-modulates the light when pulses are only
+	// microseconds wide, because a frequency-dependent fraction of each pulse
+	// is lost to switching edges (hardware-verified: 10-20 ms ripple at 8 kHz,
+	// matching the triangle traversal time). Both artefacts are only VISIBLE
+	// at low brightness — where the LED current, and with it the EMI energy
+	// worth spreading, is low anyway. So the sweep is gated on duty for every
+	// bank: below the gate it FREEZES in place (no step and no return-to-base,
+	// which would itself be an artefact-prone divider write) and resumes from
+	// the frozen position once every lit channel is bright enough again.
 	if(!updateSpectrumGate()) {
 		return;
 	}
