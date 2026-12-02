@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#define HWPWM_MOCK_SDK 1
 #define IRAM_ATTR
 #define DRAM_ATTR
 #define SOC_LEDC_CHANNEL_NUM 8
@@ -69,6 +70,8 @@ inline int stops = 0;
 inline int deconfigures = 0;
 inline int startError = 0;
 inline uint32_t duty[2][8]{};
+inline uint8_t dutyFrac[2][8]{}; // Q4 dither fraction merged into the hardware duty register
+inline int fracWrites = 0;
 inline uint32_t target[2][8]{};
 inline uint32_t frequency[2][4]{};
 inline bool fadeConfigured[2][8]{};
@@ -171,6 +174,7 @@ inline int ledc_timer_config(const ledc_timer_config_t* c) {
 }
 inline int ledc_channel_config(const ledc_channel_config_t* c) {
 	Mock::duty[c->speed_mode][c->channel] = c->duty;
+	Mock::dutyFrac[c->speed_mode][c->channel] = 0;
 	Mock::target[c->speed_mode][c->channel] = c->duty;
 	Mock::fadeConfigured[c->speed_mode][c->channel] = false;
 	return ESP_OK;
@@ -189,8 +193,15 @@ inline uint32_t ledc_get_freq(int mode, int timer) { return Mock::frequency[mode
 inline uint32_t ledc_get_duty(int mode, int ch) { return Mock::duty[mode][ch]; }
 inline int ledc_set_duty(int mode, int ch, uint32_t duty) {
 	Mock::duty[mode][ch] = duty;
+	Mock::dutyFrac[mode][ch] = 0; // the driver writes the register with a zero fraction
 	Mock::fadeConfigured[mode][ch] = false;
 	return ESP_OK;
+}
+// Mirrors the direct Q4 duty register write used for hardware dithering.
+inline void hwSetDutyFraction(int mode, int ch, uint32_t duty, uint8_t frac) {
+	assert(Mock::duty[mode][ch] == duty);
+	Mock::dutyFrac[mode][ch] = frac & 0x0F;
+	++Mock::fracWrites;
 }
 inline int ledc_update_duty(int mode, int ch) {
 	++Mock::dutyUpdates;
@@ -203,6 +214,7 @@ inline int ledc_set_duty_with_hpoint(int mode, int ch, uint32_t duty, int) {
 inline int ledc_fade_stop(int, int) { return ESP_OK; }
 inline int ledc_set_fade_step_and_start(int mode, int ch, uint32_t duty, int, uint32_t, int) {
 	Mock::fadeConfigured[mode][ch] = true;
+	Mock::dutyFrac[mode][ch] = 0; // a started ramp clears the fractional duty bits
 	++Mock::starts; Mock::target[mode][ch] = duty; return Mock::startError;
 }
 inline int ledc_set_fade_time_and_start(int mode, int ch, uint32_t duty, uint32_t, int) {
