@@ -481,7 +481,8 @@ int main()
 		drain();
 	}
 	drain();
-	// Spread spectrum sweeps the base frequency in bounded, glitch-safe steps.
+	// Spread spectrum on low-speed timers never touches the running timer:
+	// the spectrum is spread via glitch-free pulse-position (hpoint) updates.
 	{
 		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit
 		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
@@ -490,17 +491,143 @@ int main()
 		Pwm ss(pins, ssConfig);
 		assert(ss.isInitialized());
 		// A one-cycle subsampling interval is clamped to two PWM periods so a
-		// pending divider latch completes before the next one is armed.
+		// pending latch completes before the next one is armed.
 		assert(ss.spectrumIntervalUs_ == 2 * 1000000 / 8000);
+		const uint32_t maxDuty = 4095;
+		const uint32_t width = (maxDuty + 1) * 15 / 100;
+		assert(ss.setDutyChan(0, 1000, true));
+		Mock::freqHistory.clear();
+		Mock::hpointHistory.clear();
+		const auto stepsBefore = ss.spreadSpectrumStepCount();
+		for(int i = 0; i < 100; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		// The timer frequency is never re-latched on a low-speed bank...
+		assert(Mock::freqHistory.empty());
+		// ...the pulse position carries the modulation instead.
+		assert(Mock::hpointHistory.size() >= 95);
+		assert(ss.spreadSpectrumStepCount() >= stepsBefore + 95);
+		bool jittered = false;
+		for(const auto& entry : Mock::hpointHistory) {
+			assert(entry.first == 0);
+			const uint32_t h = uint32_t(entry.second);
+			// Within the configured jitter window around the base phase (0)...
+			assert(h <= width);
+			// ...and the turn-off compare point stays inside the period.
+			assert(h + 1000 <= maxDuty);
+			jittered = jittered || h != uint32_t(Mock::hpointHistory.front().second);
+		}
+		assert(jittered);
+		// Q4 dither fraction survives the hpoint rewrite.
+		assert(ss.setDutyChanExt(0, (1000 << 4) | 5, true));
+		assert(Mock::dutyFrac[0][0] == 5);
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::dutyFrac[0][0] == 5);
+		// Steps are deferred while a hardware fade is active...
+		assert(ss.fadeChan(0, 100, 10));
+		Mock::hpointHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.empty());
+		Mock::complete(0, 0);
+		poll();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.size() == 1);
+		// ...and while a staged duty write awaits update(), so the step cannot
+		// latch it early.
+		assert(ss.setDutyChan(0, 200, false));
+		Mock::hpointHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.empty());
+		ss.update();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.size() == 1);
+		// Fully-off channels have no edges to spread.
+		assert(ss.setDutyChan(0, 0, true));
+		Mock::hpointHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.empty());
+		assert(Mock::freqHistory.empty());
+		// The jitter rides ON TOP of a configured phase shift...
+		assert(ss.setDutyChan(0, 1000, true));
+		assert(Mock::hpoint[0][0] == 0);
+		assert(ss.setPhaseShiftChan(0, 500));
+		assert(Mock::hpoint[0][0] == 500);
+		Mock::hpointHistory.clear();
+		for(int i = 0; i < 50; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::hpointHistory.size() >= 45);
+		bool offBase = false;
+		for(const auto& entry : Mock::hpointHistory) {
+			const uint32_t h = uint32_t(entry.second);
+			assert(h <= 500 + width);
+			assert(h + 1000 <= maxDuty);
+			offBase = offBase || h != 500;
+		}
+		assert(offBase);
+		// ...a fade start re-stages the configured base hpoint so the rising
+		// ramp cannot overrun the counter range with a stale jitter offset...
+		assert(ss.fadeChan(0, 3000, 10));
+		assert(Mock::hpoint[0][0] == 500);
+		Mock::complete(0, 0);
+		poll();
+		// ...and an immediate duty write restores the base too.
+		Mock::hpoint[0][0] = 4000; // simulate stale jitter
+		assert(ss.setDutyChan(0, 900, true));
+		assert(Mock::hpoint[0][0] == 500);
+		// Any timer frequency change unconditionally re-applies duty + hpoint
+		// (+ dither fraction) and re-latches (ESPHome technique).
+		assert(ss.setDutyChanExt(0, (900 << 4) | 7, true));
+		assert(Mock::dutyFrac[0][0] == 7);
+		Mock::hpointHistory.clear();
+		const auto updatesBefore = Mock::dutyUpdates;
+		assert(ss.setFrequency(9000));
+		assert(Mock::hpointHistory.size() == 1);
+		assert(Mock::hpointHistory.front().second == 500);
+		assert(Mock::duty[0][0] == 900);
+		assert(Mock::dutyFrac[0][0] == 7);
+		assert(Mock::dutyUpdates > updatesBefore);
+		drain();
+	}
+	drain();
+#if SOC_LEDC_SUPPORT_HS_MODE
+	// Classic-ESP32 high-speed timers have documented glitch-free changeover:
+	// spread spectrum sweeps the base frequency there in bounded steps.
+	{
+		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit
+		ssConfig.timer.speed_mode = LEDC_HIGH_SPEED_MODE;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		assert(ss.setDutyChan(0, 1000, true));
 		const int32_t base = 8000;
 		const int32_t width = base * 15 / 100;
 		const int32_t maxStep = 3 * (width / 16) / 2; // bounded per-step delta
 		Mock::freqHistory.clear();
-		for(int i = 0; i < 200; ++i) {
+		Mock::hpointHistory.clear();
+		for(int i = 0; i < 400; ++i) {
 			Mock::now += ss.spectrumIntervalUs_;
 			poll();
 		}
-		assert(Mock::freqHistory.size() >= 190);
+		assert(Mock::freqHistory.size() >= 390);
+		// Every accepted frequency step unconditionally re-applies duty+hpoint
+		// at the configured base phase (ESPHome technique) — never jittered.
+		assert(Mock::hpointHistory.size() == Mock::freqHistory.size());
+		for(const auto& entry : Mock::hpointHistory) {
+			assert(entry.first == 0);
+			assert(entry.second == 0);
+		}
+		assert(Mock::duty[1][0] == 1000);
 		int32_t prev = base, minF = base, maxF = base;
 		for(const auto& entry : Mock::freqHistory) {
 			assert(entry.first == 0);
@@ -521,14 +648,67 @@ int main()
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::freqHistory.empty());
-		Mock::complete(0, 0);
+		Mock::complete(1, 0);
 		poll();
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::freqHistory.size() == 1);
+		// The Q4 dither fraction survives the post-sweep duty re-apply.
+		assert(ss.setDutyChanExt(0, (300 << 4) | 5, true));
+		assert(Mock::dutyFrac[1][0] == 5);
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::dutyFrac[1][0] == 5);
+		assert(Mock::duty[1][0] == 300);
 		drain();
 	}
 	drain();
+#endif
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+	// Classic ESP32: a pending duty latch (conf1.duty_start) defers optional
+	// register writes — spread-spectrum steps and dither-fraction restores —
+	// instead of arming a second update on top of it.
+	{
+		Pwm::Config ssConfig = config; // low-speed bank, 8000 Hz, 12-bit
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		assert(ss.setDutyChan(0, 1000, true));
+		// A pending latch defers the spread-spectrum step...
+		Mock::dutyStartPending[0][0] = true;
+		Mock::hpointHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.empty());
+		// ...until it clears.
+		Mock::dutyStartPending[0][0] = false;
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::hpointHistory.size() == 1);
+		drain();
+	}
+	drain();
+	{
+		// The post-fade dither-fraction restore is deferred while the latch is
+		// pending, then retried by the worker until it lands.
+		Pwm pwm(pins, config);
+		assert(pwm.isInitialized());
+		assert(pwm.fadeChanExt(0, (500 << 4) | 9, 10));
+		Mock::dutyStartPending[0][0] = true;
+		Mock::complete(0, 0);
+		poll();
+		assert(Mock::dutyFrac[0][0] == 0); // restore deferred
+		Mock::dutyStartPending[0][0] = false;
+		Mock::now += 1000; // past the two-PWM-period retry deadline
+		poll();
+		assert(Mock::dutyFrac[0][0] == 9);
+		assert(Mock::duty[0][0] == 500);
+		drain();
+	}
+	drain();
+#endif
 	// A normally initialized instance must release hardware without setFrequency().
 	{
 		const auto stops = Mock::stops;
