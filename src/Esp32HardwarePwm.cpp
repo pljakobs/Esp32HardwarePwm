@@ -532,11 +532,9 @@ bool Esp32HardwarePwm::setDutyChanExt(uint8_t channel, uint32_t dutyExt, bool up
 
 	debug_i("Setting duty for pin %d channel %d: %d (+%u/%u)", cfg.gpioPin, cfg.channel, duty, unsigned(frac),
 			unsigned(DitherSteps));
-	// Re-stage hpoint together with the duty: the spread-spectrum pulse-position
-	// stepper may have moved the hardware hpoint off its configured base, and a
-	// larger duty combined with a jittered hpoint could push the turn-off
-	// compare point (hpoint + duty) past the counter range (output latches
-	// high). Restoring the base keeps the invariant regardless of jitter state.
+	// Re-stage hpoint together with the duty so the channel's configured phase
+	// base is always re-asserted by an immediate duty write, keeping the
+	// invariant hpoint + duty <= counter range regardless of register history.
 	auto result = ledc_set_duty_with_hpoint(timer_.speed_mode, cfg.channel, duty, cfg.hpoint);
 	if(result != ESP_OK) {
 		debug_e("setDutyChan: channel %u failed: %s", channel, esp_err_to_name(result));
@@ -745,15 +743,6 @@ bool Esp32HardwarePwm::fadeHwChan(uint8_t channel_idx, uint32_t target_duty, uin
 	}
 	fadeDone_[channel_idx] = false;
 	pins_[channel_idx].targetDuty = target_duty;
-	if(spectrumUsesPulsePosition()) {
-		// The pulse-position stepper may have moved the hardware hpoint off its
-		// configured base. The fade engine ramps only the duty, so a rising ramp
-		// could push (jittered hpoint + duty) past the counter range and latch
-		// the output high. Re-stage the base hpoint; it latches together with
-		// the fade start. (Spectrum steps stay deferred while the fade runs.)
-		ledc_set_duty_with_hpoint(timer_.speed_mode, pins_[channel_idx].channel, currentDuty,
-								  pins_[channel_idx].hpoint);
-	}
 	PWM_TIMING_TRACE(0, channel_idx, target_duty, fade_time_ms);
 	PWM_TIMING_TRACE(4, channel_idx, range, useSteps ? selection.cycles : 0);
 	esp_err_t result = useSteps
@@ -1022,14 +1011,15 @@ bool Esp32HardwarePwm::setupSpreadSpectrum(int frequency, SpreadSpectrumConfig& 
 	spreadSpectrum_ = config;
 	spectrumOffset_ = 0;
 	spectrumDir_ = 1;
+	spectrumGateOpen_ = false; // the gate (re)opens once brightness qualifies
 	if(frequency <= 0 || !spreadSpectrum_.Subsampling) {
 		return false;
 	}
 	spectrumIntervalUs_ = std::max(uint32_t(1), uint32_t(1000000ULL * spreadSpectrum_.Subsampling / frequency));
-	// Each spread-spectrum step arms a register update (channel hpoint, or the
-	// high-speed timer divider) that is latched at a counter overflow. Keep at
-	// least two PWM periods between steps so a pending latch has completed
-	// before the next one is armed.
+	// Each spread-spectrum step arms a register update (the timer divider plus
+	// the duty re-stage) that is latched at a counter overflow. Keep at least
+	// two PWM periods between steps so a pending latch has completed before
+	// the next one is armed.
 	const uint32_t periodUs = std::max(uint32_t(1), uint32_t(1000000 / uint32_t(frequency)));
 	spectrumIntervalUs_ = std::max(spectrumIntervalUs_, 2 * periodUs);
 	nextSpectrumUs_ = esp_timer_get_time() + spectrumIntervalUs_;
@@ -1077,22 +1067,63 @@ void Esp32HardwarePwm::handleSpreadSpectrum()
 	}
 #if SOC_LEDC_SUPPORT_HS_MODE
 	if(timer_.speed_mode == LEDC_HIGH_SPEED_MODE) {
-		// Classic-ESP32 high-speed timers are the only LEDC timers with
-		// TRM-documented glitch-free runtime changeover: timer configuration
-		// updates are latched automatically at the next counter overflow.
-		// Genuine frequency modulation is safe there.
+		// Classic-ESP32 high-speed timers have TRM-documented glitch-free
+		// runtime changeover (timer configuration updates are latched
+		// automatically at the next counter overflow), so the sweep runs
+		// unconditionally — no brightness gate needed.
 		stepSpectrumFrequencySweep();
 		return;
 	}
 #endif
-	// On low-speed timers (the only kind on single-bank chips, and the classic
-	// ESP32 low-speed bank) re-latching the divider of a *running* timer is
-	// not glitch-free on real silicon: hardware testing shows occasional
-	// full-brightness PWM cycles even with minimal divider deltas. Never touch
-	// the timer; spread the spectrum through the channels' pulse position
-	// (hpoint) instead, which uses only the ordinary, overflow-synchronized
-	// channel update path.
-	stepSpectrumPulsePosition();
+	// On low-speed timers re-latching the divider of a *running* timer can
+	// glitch: hardware testing shows occasional full-brightness PWM cycles
+	// even with minimal divider deltas. Those glitches are only *visible* at
+	// low brightness — and at low brightness the LED current, and with it the
+	// radiated EMI energy, is low as well. So the sweep is gated on duty:
+	// below the threshold it FREEZES in place (no step and no return-to-base,
+	// which would itself be a glitching divider write) and resumes from the
+	// frozen position once every lit channel is bright enough again.
+	if(!updateSpectrumGate()) {
+		return;
+	}
+	stepSpectrumFrequencySweep();
+}
+
+bool Esp32HardwarePwm::updateSpectrumGate()
+{
+	if(spreadSpectrum_.GateDutyPercent == 0) {
+		return true; // ungated
+	}
+	// Effective duty of the dimmest lit channel; fully-off channels have no
+	// visible output and must not hold the gate closed.
+	const uint32_t maxDuty = getMaxDuty();
+	uint32_t minEffDuty = UINT32_MAX;
+	for(const auto& cfg : pins_) {
+		if(!cfg.isActive || cfg.currentDuty == 0) {
+			continue;
+		}
+		// Dithering raises the integer duty by one on frac/16 cycles.
+		minEffDuty = std::min(minEffDuty, cfg.currentDuty + (cfg.dutyFrac != 0 ? 1 : 0));
+	}
+	if(minEffDuty == UINT32_MAX) {
+		// Nothing is lit: there is no EMI to spread and any step would be
+		// pointless; keep the sweep frozen.
+		spectrumGateOpen_ = false;
+		return false;
+	}
+	// Hysteresis of ±2 percentage points around the configured threshold so a
+	// duty hovering at the boundary does not toggle the sweep on and off.
+	const uint32_t gate = spreadSpectrum_.GateDutyPercent;
+	const uint32_t openTicks = uint32_t(uint64_t(maxDuty) * std::min<uint32_t>(100, gate + 2) / 100);
+	const uint32_t closeTicks = uint32_t(uint64_t(maxDuty) * (gate >= 2 ? gate - 2 : 0) / 100);
+	if(spectrumGateOpen_) {
+		if(minEffDuty < closeTicks) {
+			spectrumGateOpen_ = false;
+		}
+	} else if(minEffDuty >= openTicks) {
+		spectrumGateOpen_ = true;
+	}
+	return spectrumGateOpen_;
 }
 
 void Esp32HardwarePwm::stepSpectrumFrequencySweep()
@@ -1127,19 +1158,6 @@ void Esp32HardwarePwm::stepSpectrumFrequencySweep()
 	++spectrumSteps_;
 }
 
-bool Esp32HardwarePwm::spectrumUsesPulsePosition() const
-{
-	if(spreadSpectrum_.mode == SpreadSpectrumMode::OFF) {
-		return false;
-	}
-#if SOC_LEDC_SUPPORT_HS_MODE
-	if(timer_.speed_mode == LEDC_HIGH_SPEED_MODE) {
-		return false;
-	}
-#endif
-	return true;
-}
-
 void Esp32HardwarePwm::reapplyDutyAfterFrequencyChange()
 {
 	// Changing the timer divider does not touch the channel compare registers,
@@ -1165,51 +1183,6 @@ void Esp32HardwarePwm::reapplyDutyAfterFrequencyChange()
 			// values and keeps waiting; everything else re-latches now.
 			ledc_update_duty(timer_.speed_mode, cfg.channel);
 		}
-	}
-}
-
-void Esp32HardwarePwm::stepSpectrumPulsePosition()
-{
-	const uint32_t maxDuty = getMaxDuty();
-	const uint32_t width = uint32_t(uint64_t(spreadSpectrum_.WidthPercent) * (maxDuty + 1) / 100);
-	if(width == 0) {
-		return;
-	}
-	bool stepped = false;
-	for(uint8_t i = 0; i < pins_.size(); ++i) {
-		auto& cfg = pins_[i];
-		// With dithering active the hardware raises the integer duty by one on
-		// frac out of 16 cycles; the turn-off compare must stay inside the
-		// counter range on those cycles too.
-		const uint32_t effDuty = cfg.currentDuty + (cfg.dutyFrac != 0 ? 1 : 0);
-		// A fully-off or fully-on channel has no switching edges to spread.
-		if(!cfg.isActive || cfg.currentDuty == 0 || effDuty >= maxDuty) {
-			continue;
-		}
-		// The LEDC turn-off point is hpoint + duty; if it exceeds the counter
-		// range the equality compare never matches and the output latches
-		// high. Keep the whole pulse inside the period.
-		const uint32_t headroom = maxDuty - effDuty;
-		const uint32_t base = cfg.hpoint > 0 ? uint32_t(cfg.hpoint) : 0;
-		const uint32_t lo = base > width ? base - width : 0;
-		const uint32_t hi = std::min(headroom, base + width);
-		if(hi < lo) {
-			continue; // phase-shift base leaves no jitter window at this duty
-		}
-		const uint32_t hpoint = lo + esp_random() % (hi - lo + 1);
-		if(ledc_set_duty_with_hpoint(timer_.speed_mode, cfg.channel, cfg.currentDuty, hpoint) != ESP_OK) {
-			continue;
-		}
-		if(cfg.dutyFrac != 0) {
-			// The hpoint write cleared the fractional duty bits; restore them.
-			hwSetDutyFraction(timer_.speed_mode, cfg.channel, cfg.currentDuty, cfg.dutyFrac);
-		}
-		if(ledc_update_duty(timer_.speed_mode, cfg.channel) == ESP_OK) {
-			stepped = true;
-		}
-	}
-	if(stepped) {
-		++spectrumSteps_;
 	}
 }
 

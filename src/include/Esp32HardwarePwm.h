@@ -156,9 +156,12 @@ public:
 
 	struct SpreadSpectrumConfig {
 		SpreadSpectrumMode mode = SpreadSpectrumMode::OFF; ///< Spread spectrum mode
-		uint8_t WidthPercent = 0;  ///< Modulation width: % of base frequency (high-speed timer sweep)
-								   ///< or % of PWM period (low-speed pulse-position jitter)
-		uint16_t Subsampling = 0;  ///< Number of PWM cycles between modulation updates
+		uint8_t WidthPercent = 0;						   ///< Frequency deviation as percentage of base frequency
+		uint16_t Subsampling = 0;						   ///< Number of PWM cycles between frequency updates
+		uint8_t GateDutyPercent = 30; ///< Low-speed-timer brightness gate: the sweep only steps while every
+									  ///< lit channel's duty is at or above this percentage of full scale
+									  ///< (divider re-latches can glitch visibly at low brightness, where the
+									  ///< EMI energy is low anyway). 0 = ungated. High-speed timers ignore it.
 	};
 
 	struct TimerConfig {
@@ -221,9 +224,9 @@ public:
 	uint32_t getFrequency() const;
 
 	/** @brief Diagnostic: number of spread-spectrum steps applied so far
-     * @return Cumulative count of applied steps (frequency-sweep or
-     *         pulse-position updates). Sample twice to derive the step rate
-     *         and correlate it with observed artefacts.
+     * @return Cumulative count of accepted frequency-sweep steps. Sample twice
+     *         to derive the step rate and correlate it with observed artefacts
+     *         (a frozen brightness gate shows up as a stalled count).
      */
 	uint32_t spreadSpectrumStepCount() const
 	{
@@ -770,9 +773,10 @@ private:
 	SpreadSpectrumConfig spreadSpectrum_;
 	int64_t nextSpectrumUs_ = 0;
 	uint32_t spectrumIntervalUs_ = 0;
-	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz (high-speed sweep only)
-	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down; high-speed sweep only)
+	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
+	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
 	uint32_t spectrumSteps_ = 0; ///< Diagnostic: number of applied spread-spectrum steps
+	bool spectrumGateOpen_ = false; ///< Brightness-gate hysteresis state (low-speed sweep)
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -848,22 +852,24 @@ private:
 	/**
      * @brief Advance spread spectrum modulation by one step
      *
-     * Dispatches to the mechanism that is glitch-free for the timer in use.
-     * Hardware testing (classic ESP32, low-speed bank) showed that re-latching
-     * the divider of a *running* low-speed timer via ledc_set_freq() is never
-     * glitch-free, regardless of step size: the LEDC output stage turns a
-     * channel off on an equality match of the counter, and the divider latch
-     * can make it miss that point, emitting full-brightness PWM cycles.
+     * The base frequency is swept through [base - width, base + width] as a
+     * jittered triangular ramp with a bounded per-step delta
+     * (stepSpectrumFrequencySweep()).
      *
-     * - Classic-ESP32 high-speed timers have TRM-documented glitch-free
-     *   changeover (auto-latched at counter overflow): a jittered triangular
-     *   frequency sweep is used there (stepSpectrumFrequencySweep()).
-     * - All low-speed timers (including the only bank on ESP32-C2/C3/C6/S2/S3
-     *   etc.): the timer is never touched after init. The spectrum is spread
-     *   by randomizing each channel's pulse position (hpoint) within
-     *   ±WidthPercent of the PWM period instead
-     *   (stepSpectrumPulsePosition()), using only the ordinary
-     *   overflow-synchronized channel update path.
+     * Hardware testing (classic ESP32, low-speed bank) showed that re-latching
+     * the divider of a *running* low-speed timer can glitch regardless of step
+     * size: the LEDC output stage turns a channel off on an equality match of
+     * the counter, and the divider latch can make it miss that point, emitting
+     * a full-brightness PWM cycle. Such glitches are only *visible* at low
+     * brightness — where the LED current, and with it the EMI energy worth
+     * spreading, is low anyway. Therefore:
+     *
+     * - Classic-ESP32 high-speed timers (TRM-documented glitch-free changeover,
+     *   auto-latched at counter overflow): the sweep runs unconditionally.
+     * - Low-speed timers (including the only bank on ESP32-C2/C3/C6/S2/S3
+     *   etc.): the sweep is gated on brightness (updateSpectrumGate()). Below
+     *   the gate it freezes in place — no step and no return-to-base — and
+     *   resumes from the frozen offset once every lit channel qualifies again.
      *
      * Steps are deferred while a hardware fade is active on this instance,
      * while a staged duty write awaits update(), or (classic ESP32) while a
@@ -874,31 +880,24 @@ private:
 
 	/**
      * @brief Spread-spectrum step: bounded triangular sweep of the timer frequency.
-     * @note Only safe on classic-ESP32 high-speed timers. After each accepted
-     *       frequency change, duty + hpoint (+ dither fraction) are
-     *       unconditionally re-staged and re-latched on all idle channels.
+     *
+     * After each accepted frequency change, duty + hpoint (+ dither fraction)
+     * are unconditionally re-staged and re-latched on all idle channels.
      */
 	void stepSpectrumFrequencySweep();
 
 	/**
-     * @brief Spread-spectrum step: randomize each channel's pulse position.
+     * @brief Update and query the low-speed sweep brightness gate.
      *
-     * Re-stages duty+hpoint per active channel (restoring Q4 dither bits) and
-     * latches via ledc_update_duty(). The jitter window rides on the channel's
-     * configured phase-shift hpoint and is constrained so that
-     * hpoint + duty (+1 when dithering) never exceeds the counter range.
-     */
-	void stepSpectrumPulsePosition();
-
-	/**
-     * @brief Whether spread spectrum currently modulates the pulse position.
+     * The gate is open while every lit channel (duty > 0, dither +1 included)
+     * is at or above GateDutyPercent of full scale; fully-off channels do not
+     * hold it closed, but when nothing is lit the gate stays closed. ±2
+     * percentage points of hysteresis (opens at >= gate+2, closes at < gate-2)
+     * prevent a duty hovering at the threshold from toggling the sweep.
      *
-     * True when spread spectrum is enabled on a timer where the divider must
-     * never be re-latched at runtime (all low-speed timers). When true, every
-     * immediate duty write and fade start re-stages the configured base hpoint
-     * so a duty increase cannot overrun the counter range with a stale jitter.
+     * @return true when the sweep may step
      */
-	bool spectrumUsesPulsePosition() const;
+	bool updateSpectrumGate();
 
 	/**
      * @brief Unconditionally re-stage and re-latch duty + hpoint (+ dither
