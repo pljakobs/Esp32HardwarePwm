@@ -128,6 +128,7 @@ target is zero. Native regressions cover this sequence and staged-write latching
 - **Phase Shifting**: Built-in support for phase shifting to reduce EMI
 - **Spread Spectrum**: Optional spread-spectrum modulation of the base frequency to further reduce EMI. The frequency is swept through `base ± WidthPercent%` as a jittered triangular ramp with a small bounded step per update (one update every `Subsampling` PWM cycles, at least two cycles apart). Steps are bounded because re-latching the LEDC timer divider with a large jump while the timer runs can make a channel miss its turn-off compare point and emit a full-brightness cycle (visible flicker). Updates are deferred while a hardware fade is active on the instance.
 - **Hardware Fade**: Hardware-accelerated linear fade transitions via the ESP32 LEDC fade engine
+- **Hardware Duty Dithering**: The LEDC duty register carries 4 fractional bits on every ESP32 variant — the hardware raises the integer duty by one in `frac` out of every 16 PWM cycles, with zero CPU cost. The extended (Q4 fixed-point) duty API (`setDutyChanExt`, `fadeChanExt`, …) exposes these bits, giving 16× finer effective brightness steps. This smooths the clearly visible first few duty steps at the bottom of the brightness range. Enabled by default; `setDitherEnabled(false)` reverts to nearest-integer rounding.
 - **Fade Queue**: Per-channel FIFO and CYCLIC fade queues with completion callbacks
 
 ## ESP32 LEDC Hardware Overview
@@ -325,6 +326,25 @@ uint32_t getDutyChan(uint8_t channel);
 bool     setDutyChanPercent(uint8_t channel, float pct, bool update_immediately = true, bool cie = false);
 float    getDutyChanPercent(uint8_t channel, bool cie = false);  // cie=true → inverse CIE 1931
 bool     setPhaseShiftChan(uint8_t channel, uint32_t phase_shift, bool update_immediately = true);
+```
+
+##### Extended (dithered) duty interface
+
+Extended duty values are Q4 fixed point: `dutyExt = duty * 16 + fraction`, full
+scale `getMaxDutyExt() == getMaxDuty() << DitherBits`. The 4 fractional bits map
+directly onto the hardware dither bits of the LEDC duty register, so a fraction
+of `f` lights the extra duty count in `f` of every 16 PWM cycles — effectively 4
+extra bits of resolution with no CPU involvement. Fades ramp to the integer part
+and latch the fraction when they land.
+
+```cpp
+bool     setDutyChanExt(uint8_t channel, uint32_t dutyExt, bool update_immediately = true);
+uint32_t getDutyChanExt(uint8_t channel);
+bool     fadeChanExt(uint8_t channel, uint32_t targetDutyExt, uint32_t fade_time_ms, bool queue = false);
+bool     fadeChanWithCycleLimitExt(uint8_t channel, uint32_t targetDutyExt, uint32_t fade_time_ms,
+                                   uint32_t max_cycles, bool queue = false);
+void     setDitherEnabled(bool enable);  // default: enabled
+bool     isDitherEnabled() const;
 ```
 
 ##### Pin interface (legacy)

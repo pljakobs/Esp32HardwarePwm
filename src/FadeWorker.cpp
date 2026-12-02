@@ -368,6 +368,11 @@ void FadeWorker::service()
 				if(queue.workerFadeActive && !queue.activeIsIntermediate) {
 					queue.workerFadeActive = false;
 				}
+				if(!queue.activeIsIntermediate) {
+					// The ramp landed on its integer target; latch the
+					// extended-precision dither fraction it should rest at.
+					self->applyTargetFraction(i);
+				}
 				if(state.notifyCompletion) {
 					if(queue.activeIsIntermediate) {
 						self->startNextFade(i);
