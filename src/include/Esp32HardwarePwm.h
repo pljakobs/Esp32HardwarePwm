@@ -158,10 +158,12 @@ public:
 		SpreadSpectrumMode mode = SpreadSpectrumMode::OFF; ///< Spread spectrum mode
 		uint8_t WidthPercent = 0;						   ///< Frequency deviation as percentage of base frequency
 		uint16_t Subsampling = 0;						   ///< Number of PWM cycles between frequency updates
-		uint8_t GateDutyPercent = 30; ///< Low-speed-timer brightness gate: the sweep only steps while every
-									  ///< lit channel's duty is at or above this percentage of full scale
-									  ///< (divider re-latches can glitch visibly at low brightness, where the
-									  ///< EMI energy is low anyway). 0 = ungated. High-speed timers ignore it.
+		uint8_t GateDutyPercent = 30; ///< Brightness gate: the sweep only steps while every lit channel's
+									  ///< duty is at or above this percentage of full scale. Divider
+									  ///< re-latches can glitch visibly on low-speed timers, and on any
+									  ///< timer the sweep amplitude-modulates µs-wide pulses via edge
+									  ///< losses — both only visible at low brightness, where the EMI
+									  ///< energy is low anyway. 0 = ungated. Applies to all banks.
 	};
 
 	struct TimerConfig {
@@ -776,7 +778,7 @@ private:
 	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
 	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
 	uint32_t spectrumSteps_ = 0; ///< Diagnostic: number of applied spread-spectrum steps
-	bool spectrumGateOpen_ = false; ///< Brightness-gate hysteresis state (low-speed sweep)
+	bool spectrumGateOpen_ = false; ///< Brightness-gate hysteresis state (spread-spectrum sweep)
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -856,20 +858,21 @@ private:
      * jittered triangular ramp with a bounded per-step delta
      * (stepSpectrumFrequencySweep()).
      *
-     * Hardware testing (classic ESP32, low-speed bank) showed that re-latching
-     * the divider of a *running* low-speed timer can glitch regardless of step
-     * size: the LEDC output stage turns a channel off on an equality match of
-     * the counter, and the divider latch can make it miss that point, emitting
-     * a full-brightness PWM cycle. Such glitches are only *visible* at low
-     * brightness — where the LED current, and with it the EMI energy worth
-     * spreading, is low anyway. Therefore:
+     * Hardware testing (classic ESP32) showed two low-duty artefacts:
+     * re-latching the divider of a *running* low-speed timer can make a
+     * channel miss its equality-matched turn-off compare and emit a
+     * full-brightness PWM cycle; and on any timer — including high-speed
+     * timers with their TRM-documented glitch-free changeover — the sweep
+     * itself amplitude-modulates the light when pulses are only microseconds
+     * wide, because a frequency-dependent fraction of each pulse is lost to
+     * switching edges (visible as ripple at the triangle traversal period).
+     * Both artefacts are only *visible* at low brightness, where the LED
+     * current — and with it the EMI energy worth spreading — is low anyway.
      *
-     * - Classic-ESP32 high-speed timers (TRM-documented glitch-free changeover,
-     *   auto-latched at counter overflow): the sweep runs unconditionally.
-     * - Low-speed timers (including the only bank on ESP32-C2/C3/C6/S2/S3
-     *   etc.): the sweep is gated on brightness (updateSpectrumGate()). Below
-     *   the gate it freezes in place — no step and no return-to-base — and
-     *   resumes from the frozen offset once every lit channel qualifies again.
+     * The sweep is therefore gated on brightness on every bank
+     * (updateSpectrumGate()). Below the gate it freezes in place — no step and
+     * no return-to-base — and resumes from the frozen offset once every lit
+     * channel qualifies again.
      *
      * Steps are deferred while a hardware fade is active on this instance,
      * while a staged duty write awaits update(), or (classic ESP32) while a
@@ -887,7 +890,7 @@ private:
 	void stepSpectrumFrequencySweep();
 
 	/**
-     * @brief Update and query the low-speed sweep brightness gate.
+     * @brief Update and query the sweep brightness gate (all banks).
      *
      * The gate is open while every lit channel (duty > 0, dither +1 included)
      * is at or above GateDutyPercent of full scale; fully-off channels do not

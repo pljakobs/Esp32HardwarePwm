@@ -575,6 +575,35 @@ int main()
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::freqHistory.empty());
+		// The gate compares integer LEDC ticks, not Q4 units: 10% duty fed
+		// through the extended API (as the firmware does) keeps the sweep
+		// frozen — a Q4/integer mix-up would read it as 160% and sweep.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() / 10, true));
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 20; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty());
+		// 40% extended duty reopens the gate.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() * 2 / 5, true));
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// Mid-fade, steps stay deferred; a fade landing below the gate leaves
+		// the sweep frozen afterwards (currentDuty tracks the landed target).
+		assert(ss.fadeChanExt(0, ss.getMaxDutyExt() / 10, 10));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty()); // deferred during the ramp
+		Mock::complete(0, 0);
+		poll();
+		for(int i = 0; i < 5; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty()); // landed at 10%: gate closed
 		// Q4 dither fraction survives the post-step duty re-apply.
 		assert(ss.setDutyChanExt(0, (1400 << 4) | 5, true));
 		assert(Mock::dutyFrac[0][0] == 5);
@@ -691,9 +720,9 @@ int main()
 	}
 	drain();
 #if SOC_LEDC_SUPPORT_HS_MODE
-	// (d) Classic-ESP32 high-speed timers have documented glitch-free
-	// changeover: the sweep runs UNGATED there, regardless of duty (1000/4095
-	// = 24% is below the default low-speed gate).
+	// Classic-ESP32 high-speed timers: glitch-free divider changeover per the
+	// TRM, but the sweep is brightness-gated there too (edge losses amplitude-
+	// modulate µs-wide pulses regardless of bank).
 	{
 		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit
 		ssConfig.timer.speed_mode = LEDC_HIGH_SPEED_MODE;
@@ -702,7 +731,7 @@ int main()
 		ssConfig.spreadSpectrum.Subsampling = 1;
 		Pwm ss(pins, ssConfig);
 		assert(ss.isInitialized());
-		assert(ss.setDutyChan(0, 1000, true));
+		assert(ss.setDutyChan(0, 1400, true)); // above the brightness gate
 		const int32_t base = 8000;
 		const int32_t width = base * 15 / 100;
 		const int32_t maxStep = 3 * (width / 16) / 2; // bounded per-step delta
@@ -720,7 +749,7 @@ int main()
 			assert(entry.first == 0);
 			assert(entry.second == 0);
 		}
-		assert(Mock::duty[1][0] == 1000);
+		assert(Mock::duty[1][0] == 1400);
 		int32_t prev = base, minF = base, maxF = base;
 		for(const auto& entry : Mock::freqHistory) {
 			assert(entry.first == 0);
@@ -736,7 +765,7 @@ int main()
 		// The triangular sweep actually traverses the whole band.
 		assert(minF == base - width && maxF == base + width);
 		// Steps are deferred while a hardware fade is active.
-		assert(ss.fadeChan(0, 100, 10));
+		assert(ss.fadeChan(0, 2000, 10));
 		Mock::freqHistory.clear();
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
@@ -747,12 +776,41 @@ int main()
 		poll();
 		assert(Mock::freqHistory.size() == 1);
 		// The Q4 dither fraction survives the post-sweep duty re-apply.
-		assert(ss.setDutyChanExt(0, (300 << 4) | 5, true));
+		assert(ss.setDutyChanExt(0, (2000 << 4) | 5, true));
 		assert(Mock::dutyFrac[1][0] == 5);
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::dutyFrac[1][0] == 5);
-		assert(Mock::duty[1][0] == 300);
+		assert(Mock::duty[1][0] == 2000);
+		drain();
+	}
+	drain();
+#endif
+#if SOC_LEDC_SUPPORT_HS_MODE
+	// Regression (hardware, led-tr): with the default LOWSPEED primary bank the
+	// firmware's SECONDARY bank lands on the classic-ESP32 high-speed timer.
+	// Even with the TRM's glitch-free changeover, sweeping the divider
+	// amplitude-modulates the light at low duty — µs-wide pulses lose a
+	// frequency-dependent fraction to switching edges — which was clearly
+	// visible below ~30% brightness with a 10-20 ms period (the triangle
+	// traversal time). The brightness gate therefore applies to ALL banks,
+	// high-speed included.
+	{
+		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit — the reported setup
+		ssConfig.timer.speed_mode = LEDC_HIGH_SPEED_MODE;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 4;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		// 10% duty fed through the extended (Q4) API, as the firmware does.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() / 10, true));
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 50; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty()); // ungated HS sweep stepped here before the fix
 		drain();
 	}
 	drain();
