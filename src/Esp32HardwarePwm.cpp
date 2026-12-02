@@ -322,6 +322,13 @@ bool Esp32HardwarePwm::setFrequency(uint32_t frequency)
 	}
 
 	timer_.frequency = frequency;
+	// The hardware now runs at the new base; restart the spread-spectrum
+	// sweep from it so the next step stays small.
+	spectrumOffset_ = 0;
+	spectrumDir_ = 1;
+	if(spreadSpectrum_.mode != SpreadSpectrumMode::OFF) {
+		setupSpreadSpectrum(frequency, spreadSpectrum_);
+	}
 	// Recompute per-reload overhead correction for the new frequency
 	uint32_t overhead = computeReloadOverhead(frequency, timer_.resolution);
 	for(auto& q : fadeQueues_) {
@@ -795,10 +802,17 @@ bool Esp32HardwarePwm::initialize()
 bool Esp32HardwarePwm::setupSpreadSpectrum(int frequency, SpreadSpectrumConfig& config)
 {
 	spreadSpectrum_ = config;
+	spectrumOffset_ = 0;
+	spectrumDir_ = 1;
 	if(frequency <= 0 || !spreadSpectrum_.Subsampling) {
 		return false;
 	}
 	spectrumIntervalUs_ = std::max(uint32_t(1), uint32_t(1000000ULL * spreadSpectrum_.Subsampling / frequency));
+	// The timer divider written by a spread-spectrum step is latched at a
+	// counter overflow. Keep at least two PWM periods between steps so a
+	// pending latch has completed before the next one is armed.
+	const uint32_t periodUs = std::max(uint32_t(1), uint32_t(1000000 / uint32_t(frequency)));
+	spectrumIntervalUs_ = std::max(spectrumIntervalUs_, 2 * periodUs);
 	nextSpectrumUs_ = esp_timer_get_time() + spectrumIntervalUs_;
 	FadeWorker::wake();
 	return true;
@@ -825,9 +839,41 @@ bool IRAM_ATTR Esp32HardwarePwm::fadeDoneCallback(const ledc_cb_param_t* param, 
 
 void Esp32HardwarePwm::handleSpreadSpectrum()
 {
-	int width = (spreadSpectrum_.WidthPercent * timer_.frequency) / 100;
-	int r = esp_random() % (2 * width + 1) - width; // r in [-width, +width]
-	ledc_set_freq(timer_.speed_mode, timer_.timer_num, timer_.frequency + r);
+	// The LEDC fade engine clocks its steps from PWM cycles; changing the
+	// timer frequency underneath an active hardware fade shifts its duration
+	// and races the fade machinery. Defer this step until the channels idle.
+	for(size_t i = 0; i < pins_.size(); ++i) {
+		if(!fadeDone_[i]) {
+			return;
+		}
+	}
+	const int32_t width = int32_t(uint64_t(spreadSpectrum_.WidthPercent) * timer_.frequency / 100);
+	if(width <= 0) {
+		return;
+	}
+	// Jittered triangular sweep with a bounded per-step delta. Jumping to an
+	// independent random frequency (up to the full 2*width) re-latched the
+	// timer divider so far from its previous value that channels could miss
+	// their equality-matched turn-off point and emit full-brightness PWM
+	// cycles — visible as a bright flicker every few seconds. Small steps
+	// keep each divider update glitch-free while the sweep still spreads the
+	// PWM energy across [base - width, base + width].
+	const int32_t baseStep = std::max<int32_t>(1, width / 16);
+	const int32_t step = baseStep - baseStep / 2 + int32_t(esp_random() % uint32_t(baseStep));
+	spectrumOffset_ += spectrumDir_ * step;
+	if(spectrumOffset_ >= width) {
+		spectrumOffset_ = width;
+		spectrumDir_ = -1;
+	} else if(spectrumOffset_ <= -width) {
+		spectrumOffset_ = -width;
+		spectrumDir_ = 1;
+	}
+	const uint32_t target = uint32_t(int32_t(timer_.frequency) + spectrumOffset_);
+	if(ledc_set_freq(timer_.speed_mode, timer_.timer_num, target) != ESP_OK) {
+		// The band edge may be unreachable with the configured resolution and
+		// clock source; turn around instead of pushing further out.
+		spectrumDir_ = -spectrumDir_;
+	}
 }
 
 /* ---------------------------------------------------------------------------
