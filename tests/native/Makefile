@@ -15,7 +15,7 @@ test_worker test_worker_core0 test_worker_core1: test_worker.cpp ../../src/Esp32
 	$(CXX) $(CXXFLAGS) -Istubs test_worker.cpp ../../src/Esp32HardwarePwm.cpp ../../src/FadeWorker.cpp -o $@
 
 test_worker_classic: test_worker.cpp ../../src/Esp32HardwarePwm.cpp ../../src/FadeWorker.cpp ../../src/FadeWorker.h ../../src/include/Esp32HardwarePwm.h stubs/sdk.h
-	$(CXX) $(CXXFLAGS) -DSOC_LEDC_SUPPORT_FADE_STOP=0 -Istubs test_worker.cpp ../../src/Esp32HardwarePwm.cpp ../../src/FadeWorker.cpp -o $@
+	$(CXX) $(CXXFLAGS) -DSOC_LEDC_SUPPORT_FADE_STOP=0 -DSOC_LEDC_SUPPORT_HS_MODE=1 -Istubs test_worker.cpp ../../src/Esp32HardwarePwm.cpp ../../src/FadeWorker.cpp -o $@
 
 test_cycles: ../../samples/FadeTiming_HwPWM/test_cycle_selection.cpp ../../src/FadeTiming.h
 	$(CXX) $(CXXFLAGS) $< -o $@

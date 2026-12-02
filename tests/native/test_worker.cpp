@@ -481,26 +481,275 @@ int main()
 		drain();
 	}
 	drain();
-	// Spread spectrum sweeps the base frequency in bounded, glitch-safe steps.
+	// Spread spectrum sweeps the base frequency on all banks. On low-speed
+	// timers a divider re-latch can emit a visible full-brightness cycle at
+	// low duty — where the EMI energy worth spreading is low anyway — so the
+	// sweep is gated on brightness: it freezes in place below the gate and
+	// resumes from the frozen offset above it.
+	{
+		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit, low-speed bank
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		assert(ssConfig.spreadSpectrum.GateDutyPercent == 30); // default gate
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		// A one-cycle subsampling interval is clamped to two PWM periods so a
+		// pending latch completes before the next one is armed.
+		assert(ss.spectrumIntervalUs_ == 2 * 1000000 / 8000);
+		const int32_t base = 8000;
+		const int32_t width = base * 15 / 100;
+		const int32_t maxStep = 3 * (width / 16) / 2; // bounded per-step delta
+		// maxDuty 4095, gate 30% ± 2 points: opens at >= 1310, closes at < 1146.
+		// (a) Below the gate (1000/4095 = 24%) the sweep never touches the timer.
+		assert(ss.setDutyChan(0, 1000, true));
+		Mock::freqHistory.clear();
+		const auto stepsBefore = ss.spreadSpectrumStepCount();
+		for(int i = 0; i < 50; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty());
+		assert(ss.spreadSpectrumStepCount() == stepsBefore);
+		// (b) Above the open threshold (1400 >= 1310) the sweep runs: bounded
+		// steps inside the band, and every accepted step re-applies
+		// duty+hpoint at the configured base phase (ESPHome technique).
+		assert(ss.setDutyChan(0, 1400, true));
+		Mock::freqHistory.clear();
+		Mock::hpointHistory.clear();
+		for(int i = 0; i < 400; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.size() >= 390);
+		assert(Mock::hpointHistory.size() == Mock::freqHistory.size());
+		for(const auto& entry : Mock::hpointHistory) {
+			assert(entry.first == 0 && entry.second == 0);
+		}
+		assert(Mock::duty[0][0] == 1400);
+		int32_t prev = base, minF = base, maxF = base;
+		for(const auto& entry : Mock::freqHistory) {
+			assert(entry.first == 0);
+			const int32_t f = int32_t(entry.second);
+			// Never leaves the configured band...
+			assert(f >= base - width && f <= base + width);
+			// ...and never jumps: each divider re-latch stays small.
+			assert(std::abs(f - prev) <= maxStep);
+			prev = f;
+			minF = std::min(minF, f);
+			maxF = std::max(maxF, f);
+		}
+		// The triangular sweep actually traverses the whole band.
+		assert(minF == base - width && maxF == base + width);
+		// Dropping below the close threshold freezes the sweep IN PLACE: no
+		// step and no return-to-base (that divider write would itself glitch).
+		const int32_t frozen = prev;
+		assert(ss.setDutyChan(0, 1100, true)); // 1100 < 1146
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 20; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty());
+		// (c) Hysteresis: between the thresholds the gate keeps its state —
+		// still closed at 1250 (>= 1146 but < 1310)...
+		assert(ss.setDutyChan(0, 1250, true));
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		// ...and reopening resumes from the FROZEN sweep offset.
+		assert(ss.setDutyChan(0, 1400, true));
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		assert(std::abs(int32_t(Mock::freqHistory.front().second) - frozen) <= maxStep);
+		// (c) Once open, the gate stays open down to the close threshold...
+		assert(ss.setDutyChan(0, 1200, true)); // 1146 <= 1200 < 1310
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// ...and closes below it.
+		assert(ss.setDutyChan(0, 1100, true));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		// The gate compares integer LEDC ticks, not Q4 units: 10% duty fed
+		// through the extended API (as the firmware does) keeps the sweep
+		// frozen — a Q4/integer mix-up would read it as 160% and sweep.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() / 10, true));
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 20; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty());
+		// 40% extended duty reopens the gate.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() * 2 / 5, true));
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// Mid-fade, steps stay deferred; a fade landing below the gate leaves
+		// the sweep frozen afterwards (currentDuty tracks the landed target).
+		assert(ss.fadeChanExt(0, ss.getMaxDutyExt() / 10, 10));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty()); // deferred during the ramp
+		Mock::complete(0, 0);
+		poll();
+		for(int i = 0; i < 5; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty()); // landed at 10%: gate closed
+		// Q4 dither fraction survives the post-step duty re-apply.
+		assert(ss.setDutyChanExt(0, (1400 << 4) | 5, true));
+		assert(Mock::dutyFrac[0][0] == 5);
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::dutyFrac[0][0] == 5);
+		assert(Mock::duty[0][0] == 1400);
+		// Steps are deferred while a hardware fade is active...
+		assert(ss.fadeChan(0, 2000, 10));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		Mock::complete(0, 0);
+		poll();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// ...and while a staged duty write awaits update(), so the step cannot
+		// latch it early.
+		assert(ss.setDutyChan(0, 1500, false));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		ss.update();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// An immediate duty write re-asserts the channel's base hpoint.
+		Mock::hpoint[0][0] = 4000;
+		assert(ss.setDutyChan(0, 1600, true));
+		assert(Mock::hpoint[0][0] == 0);
+		// Any user frequency change unconditionally re-applies duty + hpoint
+		// (+ dither fraction) and re-latches (ESPHome technique).
+		assert(ss.setDutyChanExt(0, (900 << 4) | 7, true));
+		assert(Mock::dutyFrac[0][0] == 7);
+		Mock::hpointHistory.clear();
+		const auto updatesBefore = Mock::dutyUpdates;
+		assert(ss.setFrequency(9000));
+		assert(Mock::hpointHistory.size() == 1);
+		assert(Mock::hpointHistory.front().second == 0);
+		assert(Mock::duty[0][0] == 900);
+		assert(Mock::dutyFrac[0][0] == 7);
+		assert(Mock::dutyUpdates > updatesBefore);
+		drain();
+	}
+	drain();
+	// (f) Fully-off channels don't hold the gate closed, but with nothing lit
+	// the sweep stays frozen; the dimmest LIT channel rules.
+	{
+		std::vector<uint8_t> twoPins{4, 5};
+		Pwm::Config ssConfig = config;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		Pwm ss(twoPins, ssConfig);
+		assert(ss.isInitialized());
+		// All channels off: frozen.
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		// One channel off, the lit one above the gate: sweeping.
+		assert(ss.setDutyChan(1, 1400, true));
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// A second lit channel below the gate closes it again.
+		assert(ss.setDutyChan(0, 500, true));
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		drain();
+	}
+	drain();
+	// GateDutyPercent = 0 disables the gate entirely.
+	{
+		Pwm::Config ssConfig = config;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		ssConfig.spreadSpectrum.GateDutyPercent = 0;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		assert(ss.setDutyChan(0, 100, true)); // far below any gate
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		drain();
+	}
+	drain();
+	// A custom gate threshold from the config is honored (50% opens at >= 52%).
+	{
+		Pwm::Config ssConfig = config;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		ssConfig.spreadSpectrum.GateDutyPercent = 50;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		assert(ss.setDutyChan(0, 1400, true)); // 34%: above default gate, below 52%
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		assert(ss.setDutyChan(0, 2200, true)); // 53.7% >= 2129
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		drain();
+	}
+	drain();
+#if SOC_LEDC_SUPPORT_HS_MODE
+	// Classic-ESP32 high-speed timers: glitch-free divider changeover per the
+	// TRM, but the sweep is brightness-gated there too (edge losses amplitude-
+	// modulate µs-wide pulses regardless of bank).
 	{
 		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit
+		ssConfig.timer.speed_mode = LEDC_HIGH_SPEED_MODE;
 		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
 		ssConfig.spreadSpectrum.WidthPercent = 15;
 		ssConfig.spreadSpectrum.Subsampling = 1;
 		Pwm ss(pins, ssConfig);
 		assert(ss.isInitialized());
-		// A one-cycle subsampling interval is clamped to two PWM periods so a
-		// pending divider latch completes before the next one is armed.
-		assert(ss.spectrumIntervalUs_ == 2 * 1000000 / 8000);
+		assert(ss.setDutyChan(0, 1400, true)); // above the brightness gate
 		const int32_t base = 8000;
 		const int32_t width = base * 15 / 100;
 		const int32_t maxStep = 3 * (width / 16) / 2; // bounded per-step delta
 		Mock::freqHistory.clear();
-		for(int i = 0; i < 200; ++i) {
+		Mock::hpointHistory.clear();
+		for(int i = 0; i < 400; ++i) {
 			Mock::now += ss.spectrumIntervalUs_;
 			poll();
 		}
-		assert(Mock::freqHistory.size() >= 190);
+		assert(Mock::freqHistory.size() >= 390);
+		// Every accepted frequency step unconditionally re-applies duty+hpoint
+		// at the configured base phase (ESPHome technique) — never jittered.
+		assert(Mock::hpointHistory.size() == Mock::freqHistory.size());
+		for(const auto& entry : Mock::hpointHistory) {
+			assert(entry.first == 0);
+			assert(entry.second == 0);
+		}
+		assert(Mock::duty[1][0] == 1400);
 		int32_t prev = base, minF = base, maxF = base;
 		for(const auto& entry : Mock::freqHistory) {
 			assert(entry.first == 0);
@@ -516,19 +765,101 @@ int main()
 		// The triangular sweep actually traverses the whole band.
 		assert(minF == base - width && maxF == base + width);
 		// Steps are deferred while a hardware fade is active.
-		assert(ss.fadeChan(0, 100, 10));
+		assert(ss.fadeChan(0, 2000, 10));
 		Mock::freqHistory.clear();
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::freqHistory.empty());
-		Mock::complete(0, 0);
+		Mock::complete(1, 0);
 		poll();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.size() == 1);
+		// The Q4 dither fraction survives the post-sweep duty re-apply.
+		assert(ss.setDutyChanExt(0, (2000 << 4) | 5, true));
+		assert(Mock::dutyFrac[1][0] == 5);
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::dutyFrac[1][0] == 5);
+		assert(Mock::duty[1][0] == 2000);
+		drain();
+	}
+	drain();
+#endif
+#if SOC_LEDC_SUPPORT_HS_MODE
+	// Regression (hardware, led-tr): with the default LOWSPEED primary bank the
+	// firmware's SECONDARY bank lands on the classic-ESP32 high-speed timer.
+	// Even with the TRM's glitch-free changeover, sweeping the divider
+	// amplitude-modulates the light at low duty — µs-wide pulses lose a
+	// frequency-dependent fraction to switching edges — which was clearly
+	// visible below ~30% brightness with a 10-20 ms period (the triangle
+	// traversal time). The brightness gate therefore applies to ALL banks,
+	// high-speed included.
+	{
+		Pwm::Config ssConfig = config; // 8000 Hz, 12-bit — the reported setup
+		ssConfig.timer.speed_mode = LEDC_HIGH_SPEED_MODE;
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 4;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		// 10% duty fed through the extended (Q4) API, as the firmware does.
+		assert(ss.setDutyChanExt(0, ss.getMaxDutyExt() / 10, true));
+		Mock::freqHistory.clear();
+		for(int i = 0; i < 50; ++i) {
+			Mock::now += ss.spectrumIntervalUs_;
+			poll();
+		}
+		assert(Mock::freqHistory.empty()); // ungated HS sweep stepped here before the fix
+		drain();
+	}
+	drain();
+#endif
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+	// Classic ESP32: a pending duty latch (conf1.duty_start) defers optional
+	// register writes — spread-spectrum steps and dither-fraction restores —
+	// instead of arming a second update on top of it.
+	{
+		Pwm::Config ssConfig = config; // low-speed bank, 8000 Hz, 12-bit
+		ssConfig.spreadSpectrum.mode = Pwm::SpreadSpectrumMode::ON;
+		ssConfig.spreadSpectrum.WidthPercent = 15;
+		ssConfig.spreadSpectrum.Subsampling = 1;
+		Pwm ss(pins, ssConfig);
+		assert(ss.isInitialized());
+		assert(ss.setDutyChan(0, 1400, true)); // above the brightness gate
+		// A pending latch defers the spread-spectrum step...
+		Mock::dutyStartPending[0][0] = true;
+		Mock::freqHistory.clear();
+		Mock::now += ss.spectrumIntervalUs_;
+		poll();
+		assert(Mock::freqHistory.empty());
+		// ...until it clears.
+		Mock::dutyStartPending[0][0] = false;
 		Mock::now += ss.spectrumIntervalUs_;
 		poll();
 		assert(Mock::freqHistory.size() == 1);
 		drain();
 	}
 	drain();
+	{
+		// The post-fade dither-fraction restore is deferred while the latch is
+		// pending, then retried by the worker until it lands.
+		Pwm pwm(pins, config);
+		assert(pwm.isInitialized());
+		assert(pwm.fadeChanExt(0, (500 << 4) | 9, 10));
+		Mock::dutyStartPending[0][0] = true;
+		Mock::complete(0, 0);
+		poll();
+		assert(Mock::dutyFrac[0][0] == 0); // restore deferred
+		Mock::dutyStartPending[0][0] = false;
+		Mock::now += 1000; // past the two-PWM-period retry deadline
+		poll();
+		assert(Mock::dutyFrac[0][0] == 9);
+		assert(Mock::duty[0][0] == 500);
+		drain();
+	}
+	drain();
+#endif
 	// A normally initialized instance must release hardware without setFrequency().
 	{
 		const auto stops = Mock::stops;

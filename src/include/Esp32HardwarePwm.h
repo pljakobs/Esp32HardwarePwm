@@ -158,6 +158,12 @@ public:
 		SpreadSpectrumMode mode = SpreadSpectrumMode::OFF; ///< Spread spectrum mode
 		uint8_t WidthPercent = 0;						   ///< Frequency deviation as percentage of base frequency
 		uint16_t Subsampling = 0;						   ///< Number of PWM cycles between frequency updates
+		uint8_t GateDutyPercent = 30; ///< Brightness gate: the sweep only steps while every lit channel's
+									  ///< duty is at or above this percentage of full scale. Divider
+									  ///< re-latches can glitch visibly on low-speed timers, and on any
+									  ///< timer the sweep amplitude-modulates µs-wide pulses via edge
+									  ///< losses — both only visible at low brightness, where the EMI
+									  ///< energy is low anyway. 0 = ungated. Applies to all banks.
 	};
 
 	struct TimerConfig {
@@ -218,6 +224,17 @@ public:
      * @return Frequency in Hz
      */
 	uint32_t getFrequency() const;
+
+	/** @brief Diagnostic: number of spread-spectrum steps applied so far
+     * @return Cumulative count of accepted frequency-sweep steps. Sample twice
+     *         to derive the step rate and correlate it with observed artefacts
+     *         (a frozen brightness gate shows up as a stalled count).
+     */
+	uint32_t spreadSpectrumStepCount() const
+	{
+		Guard guard;
+		return spectrumSteps_;
+	}
 
 	/** @brief Set PWM period in microseconds
      * @param period_us Period in microseconds
@@ -760,6 +777,8 @@ private:
 	uint32_t spectrumIntervalUs_ = 0;
 	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
 	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
+	uint32_t spectrumSteps_ = 0; ///< Diagnostic: number of applied spread-spectrum steps
+	bool spectrumGateOpen_ = false; ///< Brightness-gate hysteresis state (spread-spectrum sweep)
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -835,20 +854,62 @@ private:
 	/**
      * @brief Advance spread spectrum modulation by one step
      *
-     * Sweeps the PWM base frequency through [base - width, base + width] as a
-     * jittered triangular ramp with a bounded per-step frequency delta, instead
-     * of jumping to an independent random frequency on every update. Each step
-     * re-latches the LEDC timer divider on a *running* timer; the LEDC output
-     * stage turns a channel off on an equality match of the counter, so large
-     * divider jumps can make a channel miss its turn-off point and emit a
-     * full-brightness cycle (visible flicker). Bounded steps keep every
-     * re-latch small enough to be glitch-free on all ESP32 variants while
-     * still spreading the PWM energy across the configured band.
+     * The base frequency is swept through [base - width, base + width] as a
+     * jittered triangular ramp with a bounded per-step delta
+     * (stepSpectrumFrequencySweep()).
      *
-     * Steps are deferred while any hardware fade is active on this instance,
-     * since the LEDC fade engine derives its step timing from PWM cycles.
+     * Hardware testing (classic ESP32) showed two low-duty artefacts:
+     * re-latching the divider of a *running* low-speed timer can make a
+     * channel miss its equality-matched turn-off compare and emit a
+     * full-brightness PWM cycle; and on any timer — including high-speed
+     * timers with their TRM-documented glitch-free changeover — the sweep
+     * itself amplitude-modulates the light when pulses are only microseconds
+     * wide, because a frequency-dependent fraction of each pulse is lost to
+     * switching edges (visible as ripple at the triangle traversal period).
+     * Both artefacts are only *visible* at low brightness, where the LED
+     * current — and with it the EMI energy worth spreading — is low anyway.
+     *
+     * The sweep is therefore gated on brightness on every bank
+     * (updateSpectrumGate()). Below the gate it freezes in place — no step and
+     * no return-to-base — and resumes from the frozen offset once every lit
+     * channel qualifies again.
+     *
+     * Steps are deferred while a hardware fade is active on this instance,
+     * while a staged duty write awaits update(), or (classic ESP32) while a
+     * previous duty latch (conf1.duty_start) is still pending on any owned
+     * channel.
      */
 	void handleSpreadSpectrum();
+
+	/**
+     * @brief Spread-spectrum step: bounded triangular sweep of the timer frequency.
+     *
+     * After each accepted frequency change, duty + hpoint (+ dither fraction)
+     * are unconditionally re-staged and re-latched on all idle channels.
+     */
+	void stepSpectrumFrequencySweep();
+
+	/**
+     * @brief Update and query the sweep brightness gate (all banks).
+     *
+     * The gate is open while every lit channel (duty > 0, dither +1 included)
+     * is at or above GateDutyPercent of full scale; fully-off channels do not
+     * hold it closed, but when nothing is lit the gate stays closed. ±2
+     * percentage points of hysteresis (opens at >= gate+2, closes at < gate-2)
+     * prevent a duty hovering at the threshold from toggling the sweep.
+     *
+     * @return true when the sweep may step
+     */
+	bool updateSpectrumGate();
+
+	/**
+     * @brief Unconditionally re-stage and re-latch duty + hpoint (+ dither
+     *        fraction) on all idle channels after a timer frequency change.
+     *
+     * Channels with a staged write awaiting update() are re-staged with their
+     * identical pending values but not latched. Fading channels are skipped.
+     */
+	void reapplyDutyAfterFrequencyChange();
 
 	// Fade callback registered with ledc_cb_register per channel — runs in ISR context
 	static bool IRAM_ATTR fadeDoneCallback(const ledc_cb_param_t* param, void* arg);
