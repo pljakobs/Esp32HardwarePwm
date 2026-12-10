@@ -158,9 +158,16 @@ bool FadeWorker::ensure()
 	if(result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
 		return false;
 	}
-	// No affinity: works with CONFIG_FREERTOS_UNICORE and multi-core targets.
 	TaskHandle_t task = nullptr;
-	if(xTaskCreate(workerTask, "pwm-worker", 4096, nullptr, tskIDLE_PRIORITY + 2, &task) != pdPASS) {
+#ifdef HWPWM_SERVICE_CORE
+	static_assert(HWPWM_SERVICE_CORE >= 0 && HWPWM_SERVICE_CORE < portNUM_PROCESSORS,
+				  "HWPWM_SERVICE_CORE must select an enabled CPU");
+	const auto created = xTaskCreatePinnedToCore(workerTask, "pwm-worker", 4096, nullptr,
+											   tskIDLE_PRIORITY + 2, &task, HWPWM_SERVICE_CORE);
+#else
+	const auto created = xTaskCreate(workerTask, "pwm-worker", 4096, nullptr, tskIDLE_PRIORITY + 2, &task);
+#endif
+	if(created != pdPASS) {
 		if(timer_) {
 			esp_timer_delete(timer_);
 		}
@@ -244,10 +251,10 @@ bool FadeWorker::timerInUse(const Esp32HardwarePwm* except, ledc_mode_t speedMod
  * @param instance PWM instance identifier.
  * @return @c true if a notification is queued; otherwise @c false.
  */
-bool FadeWorker::hasNotifications(uint32_t instance)
+bool FadeWorker::hasNotifications(uint32_t instance, int channel)
 {
 	for(const auto& notification : notifications_) {
-		if(notification.instance == instance) {
+		if(notification.instance == instance && (channel < 0 || notification.channel == channel)) {
 			return true;
 		}
 	}
@@ -455,6 +462,7 @@ void FadeWorker::dispatch(uint32_t)
 			self->states_[n.channel].dispatching = true;
 		}
 		++self->callbacksInFlight_;
+		++self->states_[n.channel].callbacksInFlight;
 		unlock();
 		if(n.kind == Full || n.kind == Degraded) {
 			if(errorCb) {
@@ -468,6 +476,7 @@ void FadeWorker::dispatch(uint32_t)
 		self = findInstance(false);
 		if(self) {
 			--self->callbacksInFlight_;
+			--self->states_[n.channel].callbacksInFlight;
 		}
 		self = findInstance();
 		if(self && n.kind == Complete) {
@@ -478,6 +487,7 @@ void FadeWorker::dispatch(uint32_t)
 			if(!more) {
 				auto emptyCb = self->onQueueEmpty_;
 				++self->callbacksInFlight_;
+				++self->states_[n.channel].callbacksInFlight;
 				unlock();
 				if(emptyCb) {
 					emptyCb(n.channel);
@@ -486,6 +496,7 @@ void FadeWorker::dispatch(uint32_t)
 				self = findInstance(false);
 				if(self) {
 					--self->callbacksInFlight_;
+					--self->states_[n.channel].callbacksInFlight;
 				}
 			}
 		}

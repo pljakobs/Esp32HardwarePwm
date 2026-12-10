@@ -4,9 +4,21 @@ A comprehensive C++ wrapper for the ESP32 LEDC PWM functionality, designed for t
 
 ## Experimental shared fade worker
 
-This branch uses **one unpinned FreeRTOS worker** (priority idle + 2, 4096-byte
-stack) for all instances. It runs on single-core and multi-core FreeRTOS
-configurations without SoC-name checks or affinity settings.
+This branch uses **one FreeRTOS worker**, unpinned by default (priority idle + 2,
+4096-byte stack), for all instances. It runs on single-core and multi-core
+FreeRTOS configurations.
+
+Set the Sming build variable `HWPWM_SERVICE_CORE=0` or `HWPWM_SERVICE_CORE=1`
+to pin the worker to an enabled CPU. Leave it empty for the default unpinned
+behavior. Changing the setting triggers a component rebuild; selecting a CPU
+outside `portNUM_PROCESSORS` fails compilation (for example, core 1 on a
+single-core build).
+
+Affinity only controls worker placement, not Sming callback delivery.
+Completion notifications still use `System.queueCallback()`, so concurrent
+posting requires a correctly synchronized Sming dispatcher even when this
+worker is unpinned. Affinity does not fix dispatcher races or guarantee
+recovery after a tcpip mailbox rejection.
 
 The LEDC ISR publishes completion signals in internal RAM under a short
 FreeRTOS ISR critical section and wakes the worker. The worker consumes
@@ -47,6 +59,24 @@ retries creation of its shared deadline timer after startup rather than failing
 the PWM constructor. Successful LEDC timer configuration is tracked immediately
 so teardown also releases channels/timers when `setFrequency()` was never called.
 
+### Controller-owned banks and channel views
+
+An application can own one instance per populated LEDC speed-mode/timer bank
+and give lights non-owning channel assignments. Configure frequency, spread
+spectrum and phase placement on the bank owner. Channel indices are positions
+in the bank's complete GPIO vector, not positions within an individual light.
+
+Use `updateChan(channel)` to flush only an assigned channel's staged write,
+without latching another client's writes or replaying completed fades.
+`hasPendingCallbacks(channel)` includes that channel's ISR, queued and executing
+notifications, including callbacks which reset their queue. The original
+whole-instance `update()` and `hasPendingCallbacks()` remain available.
+Callback delegates are still instance-wide; polling light views must not
+overwrite them with per-light delegates. The owner must outlive all views.
+
+This arrangement provides one modulation schedule per centrally owned bank;
+legacy constructors do not enforce unique timer ownership.
+
 ### Timing and calibration
 
 The previous **1500 µs Sming-dispatch estimate is not a worker measurement**.
@@ -79,8 +109,12 @@ calibration, shared instances, concurrent public/worker serialization and
 teardown (including late ISR, queued trampoline and self-deletion).
 Deferred timer initialization and hardware release without frequency setters
 have dedicated regressions.
+The suite also checks unpinned creation and explicit core 0 (single-core) and
+core 1 (dual-core) placement.
 The existing production cycle-selection tests are included.
 These mocks do not reproduce the IDF ISR/driver timing or FreeRTOS scheduler.
+The **Native Tests** GitHub Actions workflow runs this suite on every push and
+pull request, and can also be started manually. It needs no Sming SDK or hardware.
 
 `update()` latches only staged duty/phase writes. It does not re-trigger idle
 channels after a fade: LEDC retains the ramp configuration after completion,
