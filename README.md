@@ -112,8 +112,10 @@ target is zero. Native regressions cover this sequence and staged-write latching
 - **Multiple PWM Instances**: Create multiple independent PWM instances with different configurations
 - **Flexible Configuration**: Support for different frequencies, duty resolutions (1-20 bits), and speed modes
 - **Phase Shifting**: Built-in support for phase shifting to reduce EMI
-- **Spread Spectrum**: Optional spread-spectrum modulation of the base frequency to further reduce EMI
+- **Spread Spectrum**: Optional spread-spectrum modulation to further reduce EMI: the base frequency is swept through `base ± WidthPercent%` as a jittered triangular ramp with a small bounded step per update (one update every `Subsampling` PWM cycles, at least two cycles apart). Updates are deferred while a hardware fade is active, a staged duty write awaits `update()`, or — on the classic ESP32 — a previous duty latch is still pending in hardware. Sweeping a running timer is not artefact-free at low duty on **any** bank: on low-speed timers a divider re-latch can make a channel miss its equality-matched turn-off point and emit a full-brightness PWM cycle, and on every timer — including classic-ESP32 high-speed timers with their TRM-documented glitch-free changeover — the sweep itself amplitude-modulates the light when pulses are only microseconds wide, because a frequency-dependent fraction of each pulse is lost to switching edges (hardware-verified as visible ripple at the triangle traversal period, e.g. 10–20 ms at 8 kHz with `Subsampling = 4`). Both artefacts are only *visible* at low brightness — where the LED current, and with it the EMI energy worth spreading, is low as well (both scale with duty). The sweep is therefore gated on brightness on **all banks**: it only steps while every lit channel's duty is at or above `GateDutyPercent` of full scale (default 30 %, `0` = ungated, ±2 points hysteresis so a hovering duty doesn't toggle the sweep); below the gate it freezes **in place** — no step and no return-to-base, which would itself be an artefact-prone divider write — and resumes from the frozen offset when brightness recovers. Fully-off channels don't hold the gate closed. Note that the default of 30 % assumes roughly 1 kHz PWM: at higher base frequencies the pulses are proportionally shorter, edge losses make the frequency-dependent brightness modulation proportionally larger, and a higher gate value may be needed (the gate is deliberately not auto-scaled with frequency).
 - **Hardware Fade**: Hardware-accelerated linear fade transitions via the ESP32 LEDC fade engine
+- **Hardware Duty Dithering**: The LEDC duty register carries 4 fractional bits on every ESP32 variant — the hardware raises the integer duty by one in `frac` out of every 16 PWM cycles, with zero CPU cost. The extended (Q4 fixed-point) duty API (`setDutyChanExt`, `fadeChanExt`, …) exposes these bits, giving 16× finer effective brightness steps. This smooths the clearly visible first few duty steps at the bottom of the brightness range. Enabled by default; `setDitherEnabled(false)` reverts to nearest-integer rounding.
+- **Robust register sequencing** (techniques shared with ESPHome's LEDC output): the LEDC peripheral is reset once at boot before the first instance configures anything, clearing stale timers and armed duty latches left behind by a soft reboot (this assumes all LEDC users in the application go through this library); after any timer frequency change (`setFrequency()` or a spread-spectrum sweep step) duty + hpoint + dither fraction are unconditionally re-staged and re-latched on all idle channels; and on the classic ESP32 (no `SOC_LEDC_SUPPORT_FADE_STOP`) optional register writes — spread-spectrum steps and post-fade dither-fraction restores — are deferred while a channel's previous duty latch (`conf1.duty_start`) is still pending, instead of arming a second update on top of it.
 - **Fade Queue**: Per-channel FIFO and CYCLIC fade queues with completion callbacks
 
 ## ESP32 LEDC Hardware Overview
@@ -281,9 +283,10 @@ struct PhaseShiftConfig {
 };
 
 struct SpreadSpectrumConfig {
-    SpreadSpectrumMode mode         = SpreadSpectrumMode::OFF;
-    uint8_t            WidthPercent = 0;   // deviation as % of base frequency
-    uint16_t           Subsampling  = 0;   // PWM cycles between updates
+    SpreadSpectrumMode mode            = SpreadSpectrumMode::OFF;
+    uint8_t            WidthPercent    = 0;   // deviation as % of base frequency
+    uint16_t           Subsampling     = 0;   // PWM cycles between updates
+    uint8_t            GateDutyPercent = 30;  // brightness gate (all banks), % of full scale (0 = ungated)
 };
 ```
 
@@ -311,6 +314,25 @@ uint32_t getDutyChan(uint8_t channel);
 bool     setDutyChanPercent(uint8_t channel, float pct, bool update_immediately = true, bool cie = false);
 float    getDutyChanPercent(uint8_t channel, bool cie = false);  // cie=true → inverse CIE 1931
 bool     setPhaseShiftChan(uint8_t channel, uint32_t phase_shift, bool update_immediately = true);
+```
+
+##### Extended (dithered) duty interface
+
+Extended duty values are Q4 fixed point: `dutyExt = duty * 16 + fraction`, full
+scale `getMaxDutyExt() == getMaxDuty() << DitherBits`. The 4 fractional bits map
+directly onto the hardware dither bits of the LEDC duty register, so a fraction
+of `f` lights the extra duty count in `f` of every 16 PWM cycles — effectively 4
+extra bits of resolution with no CPU involvement. Fades ramp to the integer part
+and latch the fraction when they land.
+
+```cpp
+bool     setDutyChanExt(uint8_t channel, uint32_t dutyExt, bool update_immediately = true);
+uint32_t getDutyChanExt(uint8_t channel);
+bool     fadeChanExt(uint8_t channel, uint32_t targetDutyExt, uint32_t fade_time_ms, bool queue = false);
+bool     fadeChanWithCycleLimitExt(uint8_t channel, uint32_t targetDutyExt, uint32_t fade_time_ms,
+                                   uint32_t max_cycles, bool queue = false);
+void     setDitherEnabled(bool enable);  // default: enabled
+bool     isDitherEnabled() const;
 ```
 
 ##### Pin interface (legacy)

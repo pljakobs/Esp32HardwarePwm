@@ -361,6 +361,11 @@ void FadeWorker::service()
 				if(queue.workerFadeActive && !queue.activeIsIntermediate) {
 					queue.workerFadeActive = false;
 				}
+				if(!queue.activeIsIntermediate) {
+					// The ramp landed on its integer target; latch the
+					// extended-precision dither fraction it should rest at.
+					self->applyTargetFraction(i);
+				}
 				if(state.notifyCompletion) {
 					if(queue.activeIsIntermediate) {
 						self->startNextFade(i);
@@ -381,6 +386,25 @@ void FadeWorker::service()
 			if(state.deadlineUs && (!nextDeadline || state.deadlineUs < nextDeadline)) {
 				nextDeadline = state.deadlineUs;
 			}
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+			// On the classic ESP32 a dither-fraction restore is deferred while
+			// the channel's previous duty latch (conf1.duty_start) is still
+			// pending. An idle channel whose fraction has not landed yet only
+			// exists in that deferred state (abortFadeChan syncs targetFrac on
+			// cancellation); keep retrying until the latch clears.
+			if(self->fadeDone_[i] && !state.updatePending &&
+			   self->pins_[i].targetFrac != self->pins_[i].dutyFrac) {
+				self->applyTargetFraction(i);
+				if(self->pins_[i].targetFrac != self->pins_[i].dutyFrac) {
+					// Still pending; retry after roughly two PWM periods.
+					const int64_t retryUs =
+						now + std::max<int64_t>(1, 2000000 / std::max<uint32_t>(1, self->timer_.frequency));
+					if(!nextDeadline || retryUs < nextDeadline) {
+						nextDeadline = retryUs;
+					}
+				}
+			}
+#endif
 		}
 	}
 	esp_timer_stop(timer_);

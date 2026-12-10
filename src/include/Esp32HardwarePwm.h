@@ -10,6 +10,8 @@
  *
  * This library wraps the ESP32 LEDC peripheral to provide hardware PWM with:
  * - Configurable duty resolution (1–20 bits) and frequency
+ * - Hardware duty dithering: 4 fractional duty bits (extended Q4 duty API)
+ *   smooth the visible low-brightness steps at zero CPU cost
  * - Multiple independent instances with distinct timer configurations
  * - Phase shifting (hpoint) for EMI/noise/power-spike reduction
  * - Spread spectrum modulation
@@ -100,6 +102,18 @@ public:
 	static constexpr uint8_t BadChannel = 0xff; ///< Invalid PWM channel indicator
 
 	/**
+	 * @brief Number of hardware fractional duty (dither) bits.
+	 *
+	 * The LEDC duty register is Q4 fixed point on every ESP32 variant: its four
+	 * least significant bits select in how many out of 16 consecutive PWM
+	 * cycles the integer duty is increased by one. The hardware alternates the
+	 * duty between N and N+1 with no CPU involvement, giving 4 extra bits of
+	 * effective resolution at the low end of the brightness range.
+	 */
+	static constexpr uint8_t DitherBits = 4;
+	static constexpr uint32_t DitherSteps = 1u << DitherBits; ///< Fractional steps per integer duty count
+
+	/**
      * @brief Defines PWM duty cycle percentage (0.0 = off, 100.0 = full on)
      */
 	using DutyCycle = float;
@@ -144,6 +158,12 @@ public:
 		SpreadSpectrumMode mode = SpreadSpectrumMode::OFF; ///< Spread spectrum mode
 		uint8_t WidthPercent = 0;						   ///< Frequency deviation as percentage of base frequency
 		uint16_t Subsampling = 0;						   ///< Number of PWM cycles between frequency updates
+		uint8_t GateDutyPercent = 30; ///< Brightness gate: the sweep only steps while every lit channel's
+									  ///< duty is at or above this percentage of full scale. Divider
+									  ///< re-latches can glitch visibly on low-speed timers, and on any
+									  ///< timer the sweep amplitude-modulates µs-wide pulses via edge
+									  ///< losses — both only visible at low brightness, where the EMI
+									  ///< energy is low anyway. 0 = ungated. Applies to all banks.
 	};
 
 	struct TimerConfig {
@@ -205,6 +225,17 @@ public:
      */
 	uint32_t getFrequency() const;
 
+	/** @brief Diagnostic: number of spread-spectrum steps applied so far
+     * @return Cumulative count of accepted frequency-sweep steps. Sample twice
+     *         to derive the step rate and correlate it with observed artefacts
+     *         (a frozen brightness gate shows up as a stalled count).
+     */
+	uint32_t spreadSpectrumStepCount() const
+	{
+		Guard guard;
+		return spectrumSteps_;
+	}
+
 	/** @brief Set PWM period in microseconds
      * @param period_us Period in microseconds
      * @return true if successful, false otherwise
@@ -220,6 +251,31 @@ public:
      * @return Maximum duty value based on resolution
      */
 	uint32_t getMaxDuty() const;
+
+	/** @brief Get maximum extended duty value (Q4 fixed point)
+     * @return getMaxDuty() << DitherBits — full scale of the extended duty range
+     * @note Extended duty units carry DitherBits fractional bits in the low
+     *       nibble: dutyExt = integerDuty * DitherSteps + fraction.
+     */
+	uint32_t getMaxDutyExt() const
+	{
+		return getMaxDuty() << DitherBits;
+	}
+
+	/** @brief Enable/disable hardware duty dithering (default: enabled)
+     * @note Dithering is free — the LEDC hardware spreads the fractional duty
+     *       across 16 PWM cycles. Disabling it makes all extended-duty APIs
+     *       round to the nearest integer duty instead; any fraction currently
+     *       active on an idle channel is rounded away immediately.
+     */
+	void setDitherEnabled(bool enable);
+
+	/** @brief Returns true if hardware duty dithering is enabled */
+	bool isDitherEnabled() const
+	{
+		Guard guard;
+		return ditherEnabled_;
+	}
 
 	/** @brief Get duty resolution in bits
      * @return Resolution in bits (1-20)
@@ -272,11 +328,29 @@ public:
      */
 	bool setDutyChan(uint8_t channel, uint32_t duty, bool update_immediately = true);
 
+	/** @brief Set duty cycle for a channel in extended (Q4 fixed-point) units
+     * @param channel Channel index
+     * @param dutyExt Extended duty value (0 to getMaxDutyExt()); the low
+     *        DitherBits bits are the hardware-dithered fractional part
+     * @param update_immediately Apply changes immediately (default: true)
+     * @return true if successful, false otherwise
+     * @note Same cancellation semantics as setDutyChan(). With dithering
+     *       disabled the value is rounded to the nearest integer duty.
+     */
+	bool setDutyChanExt(uint8_t channel, uint32_t dutyExt, bool update_immediately = true);
+
 	/** @brief Get duty cycle for a channel (absolute value)
      * @param channel Channel index
      * @return Current duty cycle value (0 to getMaxDuty())
      */
 	uint32_t getDutyChan(uint8_t channel);
+
+	/** @brief Get duty cycle for a channel in extended (Q4 fixed-point) units
+     * @param channel Channel index
+     * @return Current duty including the active dither fraction
+     *         (0 to getMaxDutyExt())
+     */
+	uint32_t getDutyChanExt(uint8_t channel);
 
 	/** @brief Set duty cycle for a channel as a percentage
      * @param channel Channel index
@@ -294,7 +368,7 @@ public:
 			percentage = 100.0f;
 		}
 		float Y = cie ? cie1931Linear(percentage) : (percentage / 100.0f);
-		return setDutyChan(channel, static_cast<uint32_t>(Y * getMaxDuty()), update_immediately);
+		return setDutyChanExt(channel, static_cast<uint32_t>(roundf(Y * getMaxDutyExt())), update_immediately);
 	}
 
 	/** @brief Get duty cycle for a channel as a percentage
@@ -304,8 +378,8 @@ public:
      */
 	DutyCycle getDutyChanPercent(uint8_t channel, bool cie = false)
 	{
-		uint32_t duty = getDutyChan(channel);
-		uint32_t max_duty = getMaxDuty();
+		uint32_t duty = getDutyChanExt(channel);
+		uint32_t max_duty = getMaxDutyExt();
 		if(max_duty == 0) {
 			return 0.0f;
 		}
@@ -366,6 +440,19 @@ public:
 	 */
 	bool fadeChan(uint8_t channel_idx, uint32_t target_duty, uint32_t fade_time_ms, bool queue = false);
 
+	/** @brief Hardware linear fade to an extended (Q4 fixed-point) duty target.
+	 * @param channel_idx Channel index
+	 * @param target_duty_ext Target duty in extended units (0 to getMaxDutyExt())
+	 * @param fade_time_ms Duration in milliseconds
+	 * @param queue If false (default), replaces any current fade; if true, enqueues
+	 * @return true if started/enqueued successfully
+	 * @note The hardware ramp runs to the integer part of the target; the
+	 *       dither fraction is latched when the fade completes, so fades land
+	 *       exactly on the extended-precision level. With dithering disabled
+	 *       the target is rounded to the nearest integer duty.
+	 */
+	bool fadeChanExt(uint8_t channel_idx, uint32_t target_duty_ext, uint32_t fade_time_ms, bool queue = false);
+
 	/** @brief Fade to a target while limiting generated hardware microfades.
 	 * @param channel_idx Channel index
 	 * @param target_duty Target duty value
@@ -376,6 +463,18 @@ public:
 	 */
 	bool fadeChanWithCycleLimit(uint8_t channel_idx, uint32_t target_duty, uint32_t fade_time_ms,
 								uint32_t max_cycles, bool queue = false);
+
+	/** @brief Cycle-limited fade to an extended (Q4 fixed-point) duty target.
+	 * @param channel_idx Channel index
+	 * @param target_duty_ext Target duty in extended units (0 to getMaxDutyExt())
+	 * @param fade_time_ms Total requested command duration
+	 * @param max_cycles Maximum PWM cycles allowed per duty-count change
+	 * @param queue If false, replaces any current fade; if true, enqueues the command
+	 * @return true if started/enqueued successfully
+	 * @note See fadeChanExt() for how the dither fraction is applied.
+	 */
+	bool fadeChanWithCycleLimitExt(uint8_t channel_idx, uint32_t target_duty_ext, uint32_t fade_time_ms,
+								   uint32_t max_cycles, bool queue = false);
 
 	/** @brief Hardware linear fade on a channel (percentage target).
 	 * @param channel_idx Channel index
@@ -396,7 +495,7 @@ public:
 			target_pct = 100.0f;
 		}
 		float Y = cie ? cie1931Linear(target_pct) : (target_pct / 100.0f);
-		return fadeChan(channel_idx, static_cast<uint32_t>(Y * getMaxDuty()), fade_time_ms, queue);
+		return fadeChanExt(channel_idx, static_cast<uint32_t>(roundf(Y * getMaxDutyExt())), fade_time_ms, queue);
 	}
 
 	/** @brief Returns true while a hardware fade is in progress on the given channel */
@@ -628,13 +727,15 @@ private:
 	};
 	std::vector<ChannelState> states_;
 	/** @brief Internal: enqueue a fade (absolute duty). Used by fadeChan(). */
-	bool queueDutyChan(uint8_t channel, uint32_t targetDuty, uint32_t fadeTimeMs, uint32_t maxCycles = 0);
+	bool queueDutyChan(uint8_t channel, uint32_t targetDuty, uint32_t fadeTimeMs, uint32_t maxCycles = 0,
+					   uint8_t targetFrac = 0);
 
 	struct FadeEntry {
 		uint32_t targetDuty;
 		uint32_t fadeTimeMs;
 		bool isPartial = false; ///< True for intermediate segments of a split long-range fade
 		uint32_t maxCycles = 0;
+		uint8_t targetFrac = 0; ///< Dither fraction latched when this entry's fade completes
 	};
 
 	struct ChannelFadeQueue {
@@ -663,6 +764,8 @@ private:
 		ledc_channel_t channel = LEDC_CHANNEL_0; ///< LEDC hardware channel
 		uint32_t currentDuty = 0;				 ///< Last duty value written
 		uint32_t targetDuty = 0;				 ///< Target duty for in-progress fade
+		uint8_t dutyFrac = 0;					 ///< Dither fraction currently in the hardware duty register
+		uint8_t targetFrac = 0;					 ///< Dither fraction to latch when the current fade completes
 		int hpoint = 0;							 ///< Phase shift hpoint
 		bool isActive = false;					 ///< True when channel is running
 		bool configured = false;
@@ -672,6 +775,10 @@ private:
 	SpreadSpectrumConfig spreadSpectrum_;
 	int64_t nextSpectrumUs_ = 0;
 	uint32_t spectrumIntervalUs_ = 0;
+	int32_t spectrumOffset_ = 0; ///< Current sweep offset from the base frequency, in Hz
+	int8_t spectrumDir_ = 1;	 ///< Current sweep direction (+1 up, -1 down)
+	uint32_t spectrumSteps_ = 0; ///< Diagnostic: number of applied spread-spectrum steps
+	bool spectrumGateOpen_ = false; ///< Brightness-gate hysteresis state (spread-spectrum sweep)
 	PhaseShiftConfig phaseShift_;
 	std::vector<PinConfig> pins_;
 	std::vector<ChannelFadeQueue> fadeQueues_;
@@ -679,6 +786,7 @@ private:
 	bool initialized_ = false;
 	bool timerConfigured_ = false;
 	bool fadeEnabled_ = false;
+	bool ditherEnabled_ = true; ///< Hardware duty dithering (4 fractional bits), free on all SoCs
 
 	// Per-channel fade-done flags, set from LEDC fade callback (ISR-safe)
 	std::array<bool, SOC_LEDC_CHANNEL_NUM> fadeDone_{};
@@ -744,9 +852,64 @@ private:
 	bool setupSpreadSpectrum(int frequency, SpreadSpectrumConfig& config);
 
 	/**
-     * @brief Handle spread spectrum modulation
+     * @brief Advance spread spectrum modulation by one step
+     *
+     * The base frequency is swept through [base - width, base + width] as a
+     * jittered triangular ramp with a bounded per-step delta
+     * (stepSpectrumFrequencySweep()).
+     *
+     * Hardware testing (classic ESP32) showed two low-duty artefacts:
+     * re-latching the divider of a *running* low-speed timer can make a
+     * channel miss its equality-matched turn-off compare and emit a
+     * full-brightness PWM cycle; and on any timer — including high-speed
+     * timers with their TRM-documented glitch-free changeover — the sweep
+     * itself amplitude-modulates the light when pulses are only microseconds
+     * wide, because a frequency-dependent fraction of each pulse is lost to
+     * switching edges (visible as ripple at the triangle traversal period).
+     * Both artefacts are only *visible* at low brightness, where the LED
+     * current — and with it the EMI energy worth spreading — is low anyway.
+     *
+     * The sweep is therefore gated on brightness on every bank
+     * (updateSpectrumGate()). Below the gate it freezes in place — no step and
+     * no return-to-base — and resumes from the frozen offset once every lit
+     * channel qualifies again.
+     *
+     * Steps are deferred while a hardware fade is active on this instance,
+     * while a staged duty write awaits update(), or (classic ESP32) while a
+     * previous duty latch (conf1.duty_start) is still pending on any owned
+     * channel.
      */
 	void handleSpreadSpectrum();
+
+	/**
+     * @brief Spread-spectrum step: bounded triangular sweep of the timer frequency.
+     *
+     * After each accepted frequency change, duty + hpoint (+ dither fraction)
+     * are unconditionally re-staged and re-latched on all idle channels.
+     */
+	void stepSpectrumFrequencySweep();
+
+	/**
+     * @brief Update and query the sweep brightness gate (all banks).
+     *
+     * The gate is open while every lit channel (duty > 0, dither +1 included)
+     * is at or above GateDutyPercent of full scale; fully-off channels do not
+     * hold it closed, but when nothing is lit the gate stays closed. ±2
+     * percentage points of hysteresis (opens at >= gate+2, closes at < gate-2)
+     * prevent a duty hovering at the threshold from toggling the sweep.
+     *
+     * @return true when the sweep may step
+     */
+	bool updateSpectrumGate();
+
+	/**
+     * @brief Unconditionally re-stage and re-latch duty + hpoint (+ dither
+     *        fraction) on all idle channels after a timer frequency change.
+     *
+     * Channels with a staged write awaiting update() are re-staged with their
+     * identical pending values but not latched. Fading channels are skipped.
+     */
+	void reapplyDutyAfterFrequencyChange();
 
 	// Fade callback registered with ledc_cb_register per channel — runs in ISR context
 	static bool IRAM_ATTR fadeDoneCallback(const ledc_cb_param_t* param, void* arg);
@@ -763,6 +926,15 @@ private:
 
 	// Raw LEDC hardware fade — used by startNextFade only; bypasses queue and split logic
 	bool fadeHwChan(uint8_t channel_idx, uint32_t target_duty, uint32_t fade_time_ms);
+
+	// Split an extended (Q4) duty into integer duty and dither fraction,
+	// applying max-duty clamping and dither-disabled rounding.
+	void splitDutyExt(uint32_t dutyExt, uint32_t& duty, uint8_t& frac) const;
+
+	// Latch the pending dither fraction after a fade lands on its integer target.
+	// Re-arms a safe single-point duty configuration first so the latch cannot
+	// replay the completed ramp. Called by the FadeWorker on fade completion.
+	void applyTargetFraction(uint8_t channel);
 
 	// -----------------------------------------------------------------
 	// CIE 1931 perceptual correction
